@@ -109,19 +109,11 @@ jobs:
 
       - name: Build and verify Linux release
         if: matrix.docker_platform != ''
-        run: |
-          docker run --rm --init \
-            --platform "${{ matrix.docker_platform }}" \
-            -e CI \
-            -v "$GITHUB_WORKSPACE:/vault" \
-            -w /vault \
-            vault-builder:${{ matrix.target }} \
-            sh -ec '
-              cargo test
-              make dist TARGET=${{ matrix.target }}
-              make verify-dist TARGET=${{ matrix.target }}
-              target/${{ matrix.target }}/dist/vault --help
-            '
+        env:
+          PLATFORM: ${{ matrix.docker_platform }}
+          IMAGE: vault-builder:${{ matrix.target }}
+          RELEASE_TARGET: ${{ matrix.target }}
+        run: make dist-ci
 
       - name: Save release binary
         run: cp "target/${{ matrix.target }}/dist/vault" "vault-${{ matrix.target }}"

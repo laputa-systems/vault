@@ -17,6 +17,12 @@ test-ci:
 		echo "$$output"; \
 		case "$$output" in *"rage interoperability assertions executed"*) ;; *) echo "rage interoperability assertions did not execute" >&2; exit 1 ;; esac'
 
+dist-ci: test-ci
+	docker run --rm --init --platform "$(PLATFORM)" -e CI -v "$(CURDIR):/vault" -w /vault "$(IMAGE)" sh -ec '\
+		make dist "TARGET=$$1"; \
+		make verify-dist "TARGET=$$1"; \
+		"target/$$1/dist/vault" --help' sh "$(RELEASE_TARGET)"
+
 lint:
 	cargo clippy --all-targets --all-features -- --deny warnings
 
@@ -45,7 +51,7 @@ verify-dist:
 		echo "Skipping ELF checks for $(TARGET)"; \
 	fi
 
-.PHONY: test test-ci lint install dist verify-dist
+.PHONY: test test-ci dist-ci lint install dist verify-dist
 
 .PHONY: clean
 clean:
