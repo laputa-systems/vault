@@ -276,7 +276,8 @@ fn empty_stores_list_purge_and_lock_without_initializing() {
     impl Drop for Home {
         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
     }
-    let home = Home(std::env::temp_dir().join(format!("vault-empty-{}", std::process::id())));
+    let scratch = std::env::temp_dir().canonicalize().expect("resolve test scratch directory");
+    let home = Home(scratch.join(format!("vault-empty-{}", std::process::id())));
     std::fs::create_dir(&home.0).unwrap();
     std::fs::set_permissions(&home.0, std::fs::Permissions::from_mode(0o700)).unwrap();
     for exists in [false, true] {
@@ -302,7 +303,8 @@ fn listing_rejects_untrusted_ancestors_without_reading_the_store() {
 
     struct CacheHome(std::path::PathBuf);
     impl Drop for CacheHome { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
-    let home = CacheHome(std::env::temp_dir().join(format!("vault-fs-{}", std::process::id())));
+    let scratch = std::env::temp_dir().canonicalize().expect("resolve test scratch directory");
+    let home = CacheHome(scratch.join(format!("vault-fs-{}", std::process::id())));
     std::fs::create_dir(&home.0).unwrap();
     std::fs::set_permissions(&home.0, std::fs::Permissions::from_mode(0o700)).unwrap();
     let parent = home.0.join("parent");
