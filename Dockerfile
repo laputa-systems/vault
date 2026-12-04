@@ -2,6 +2,7 @@
 # Toolchain bump: edit rust-toolchain.toml only; this image reads the channel
 # from it. Bump LLVM_* and RUSTUP_VERSION (plus its checksums) separately.
 FROM alpine:3.24.2@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6
+ADD --checksum=sha256:720a05ea4b6dbac75d19bb8fd9540e5083a429f0023aeb2bb08f19f97a1eb8dd https://mirror.17166969.xyz/current/alpine/keys/stuff-078fd572.rsa.pub /etc/apk/keys/stuff-078fd572.rsa.pub
 COPY --from=oci.17166969.xyz/owned-tools@sha256:df23a1a8a44386afea9a5c5325809f2dfb4c6657021a7c8eb839a435354015cb /opt/laputa /opt/laputa
 ENV PATH=$PATH:/opt/laputa/bin
 
@@ -16,7 +17,7 @@ ARG RUSTUP_X86_64_SHA256=1552169aba2836777136ccff7a381e95c17233b5d8250cd5e10ae3c
 ARG RUSTUP_AARCH64_SHA256=956deacdc27ab82ae7ac821d5d3e9e95e4795d476d17efe99743bb8531ca1031
 
 # mold comes from the owned-tools tree because the Makefile passes -fuse-ld=mold for musl targets.
-RUN apk add --no-cache \
+RUN apk add --no-cache --repository=https://mirror.17166969.xyz/current/alpine/v3.24/main --repository=https://mirror.17166969.xyz/current/alpine/v3.24/community \
     binutils=2.45.1-r1 \
     bash=5.3.9-r1 \
     file=5.47-r2 \
