@@ -42,4 +42,3 @@ The roadmap, [docs/roadmap.md](docs/roadmap.md), holds all current and future wo
 
 - Why vault avoids the macOS Keychain: [docs/keychain.md](docs/keychain.md)
 - macOS storage harnesses: [tests/security_macos/README.md](tests/security_macos/README.md)
-- Existing-store writes encrypt only to an identity that matches `recipient`: [docs/rfc/VLT-1-recipient-write.md](docs/rfc/VLT-1-recipient-write.md)
