@@ -5,12 +5,19 @@ PREFIX ?= $(HOME)/.local
 SIGN_ID ?= -
 OS := $(shell uname -s)
 MUSL_LINK_FLAGS := $(if $(findstring linux-musl,$(TARGET)),-C link-arg=-fuse-ld=mold,)
+KACHE_BIN_DIR ?= $(patsubst %/,%,$(dir $(shell command -v kache)))
+KACHE_CACHE_DIR ?=
+KACHE_DOCKER_ARGS := $(if $(KACHE_BIN_DIR),-v "$(KACHE_BIN_DIR)/kache:/usr/local/bin/kache:ro" -v "$(KACHE_BIN_DIR)/kache-engine:/usr/local/bin/kache-engine:ro" -e RUSTC_WRAPPER=kache) $(if $(KACHE_CACHE_DIR),-v "$(KACHE_CACHE_DIR):/kache" -e KACHE_CACHE_DIR=/kache --tmpfs /kache-runtime -e KACHE_RUNTIME_DIR=/kache-runtime)
 
 test:
 	cargo test
 
+lint-ci:
+	docker run --rm --init --platform "$(PLATFORM)" $(KACHE_DOCKER_ARGS) -e CI -v "$(CURDIR):/vault" -w /vault "$(IMAGE)" \
+	  cargo clippy --all-targets --all-features -- --deny warnings
+
 test-ci:
-	docker run --rm --init --platform "$(PLATFORM)" -e CI -v "$(CURDIR):/vault" -w /vault "$(IMAGE)" sh -ec '\
+	docker run --rm --init --platform "$(PLATFORM)" $(KACHE_DOCKER_ARGS) -e CI -v "$(CURDIR):/vault" -w /vault "$(IMAGE)" sh -ec '\
 		echo "CI skips identity_cache_permissions_expiry_refresh_and_revocation_are_enforced: owner-run boundary (container keyctl unavailable)" >&2; \
 		cargo test -- --test-threads=1 --skip identity_cache_permissions_expiry_refresh_and_revocation_are_enforced; \
 		output=$$(cargo test --test terminal_cli pinned_rage_interoperates_with_vault_age_files -- --nocapture 2>&1) || { echo "$$output"; exit 1; }; \
@@ -51,7 +58,7 @@ verify-dist:
 		echo "Skipping ELF checks for $(TARGET)"; \
 	fi
 
-.PHONY: test test-ci dist-ci lint install dist verify-dist
+.PHONY: test lint-ci test-ci dist-ci lint install dist verify-dist
 
 .PHONY: clean
 clean:
