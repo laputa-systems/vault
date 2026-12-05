@@ -53,22 +53,32 @@ jobs:
           load: true
           tags: vault-builder:${{ matrix.target }}
           cache-from: type=gha,scope=vault-${{ matrix.target }}
+      - name: Install pinned kache
+        uses: laputa-systems/buildlib/setup@232ff3c587ba7561129c22dbec21348ec315a534 # v0.9.0
+        with:
+          tools: kache
+          lock: .github/tools.lock.json
+      - id: repomod-kache
+        uses: laputa-systems/buildlib/kache-restore@232ff3c587ba7561129c22dbec21348ec315a534 # v0.9.0
+        with:
+          target: native-${{ matrix.target }}
       - name: Lint in image
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          IMAGE: vault-builder:${{ matrix.target }}
         run: |
-          docker run --rm --init \
-            --platform "${{ matrix.platform }}" \
-            -e CI \
-            -v "$GITHUB_WORKSPACE:/vault" \
-            -w /vault \
-            vault-builder:${{ matrix.target }} \
-            sh -ec '
-              cargo clippy --all-targets --all-features -- --deny warnings
-            '
+          mkdir -p "$KACHE_CACHE_DIR"
+          make lint-ci
       - name: Test in image
         env:
           PLATFORM: ${{ matrix.platform }}
           IMAGE: vault-builder:${{ matrix.target }}
         run: make test-ci
+      - uses: laputa-systems/buildlib/kache-save@232ff3c587ba7561129c22dbec21348ec315a534 # v0.9.0
+        with:
+          key: ${{ steps.repomod-kache.outputs.key }}
+          cache-hit: ${{ steps.repomod-kache.outputs.cache-hit }}
+          container: true
 
   ci:
     name: CI
