@@ -6,6 +6,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 use age::secrecy::SecretString;
 use zeroize::{Zeroize, Zeroizing};
+use crate::cache::{CacheExpiry, CacheState, LEASE_DURATION_FORMS, LeaseDuration, LeaseDurationError, MAX_LEASE, UtcTime};
 use crate::store::MAX_SECRET_BYTES;
 
 #[cfg(target_os = "macos")]
@@ -13,6 +14,8 @@ mod macos;
 
 #[cfg(target_os = "macos")]
 mod secure_enclave;
+
+mod cache;
 
 mod store;
 
@@ -31,26 +34,75 @@ compile_error!("vault supports macOS and Linux");
 use crate::macos as storage;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CommandKind { Set, Isset, Get, Rm, Ls, Purge, Lock, #[cfg(target_os = "macos")] Recover }
+enum CommandKind { Set, Isset, Get, Rm, Ls, Purge, Unlock, Lock, Status, #[cfg(target_os = "macos")] Recover }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CommandArguments {
+    None,
+    SecretName,
+    LeaseDuration,
+}
+
+impl CommandArguments {
+    fn usage(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::SecretName => " <NAME>",
+            Self::LeaseDuration => " --for <DURATION>",
+        }
+    }
+
+    fn detail(self) -> String {
+        match self {
+            Self::None => String::new(),
+            Self::SecretName => "    NAME: required secret name\n".to_owned(),
+            Self::LeaseDuration => format!(
+                "    DURATION: required; hours and minutes such as {LEASE_DURATION_FORMS}, at most {}h\n",
+                MAX_LEASE.as_secs() / 3600
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UsageExit {
+    Usage,
+    LegacyFailure,
+}
 
 struct CommandSpec {
     kind: CommandKind,
     name: &'static str,
-    argument: Option<&'static str>,
+    arguments: CommandArguments,
+    usage_exit: UsageExit,
     description: &'static str,
+    notes: &'static [&'static str],
     example: &'static str,
 }
 
+const USAGE_EXIT: u8 = 2;
+const STATUS_LOCKED_EXIT: u8 = 1;
+const STATUS_UNAVAILABLE_EXIT: u8 = 2;
+
 const COMMANDS: &[CommandSpec] = &[
-    CommandSpec { kind: CommandKind::Set, name: "set", argument: Some("NAME"), description: "Store a secret, prompting on a terminal; reads stdin otherwise", example: "vault set API_KEY" },
-    CommandSpec { kind: CommandKind::Isset, name: "isset", argument: Some("NAME"), description: "Store a secret without a prompt; reads stdin", example: "vault isset API_KEY" },
-    CommandSpec { kind: CommandKind::Get, name: "get", argument: Some("NAME"), description: "Print a secret to stdout", example: "vault get API_KEY" },
-    CommandSpec { kind: CommandKind::Rm, name: "rm", argument: Some("NAME"), description: "Delete a secret", example: "vault rm API_KEY" },
-    CommandSpec { kind: CommandKind::Ls, name: "ls", argument: None, description: "List stored secret names", example: "vault ls" },
-    CommandSpec { kind: CommandKind::Purge, name: "purge", argument: None, description: "Delete every secret vault manages", example: "vault purge" },
-    CommandSpec { kind: CommandKind::Lock, name: "lock", argument: None, description: "Remove this store's cached identity", example: "vault lock" },
+    CommandSpec { kind: CommandKind::Set, name: "set", arguments: CommandArguments::SecretName, usage_exit: UsageExit::LegacyFailure, description: "Store a secret, prompting on a terminal; reads stdin otherwise", notes: &[], example: "vault set API_KEY" },
+    CommandSpec { kind: CommandKind::Isset, name: "isset", arguments: CommandArguments::SecretName, usage_exit: UsageExit::LegacyFailure, description: "Store a secret without a prompt; reads stdin", notes: &[], example: "vault isset API_KEY" },
+    CommandSpec { kind: CommandKind::Get, name: "get", arguments: CommandArguments::SecretName, usage_exit: UsageExit::LegacyFailure, description: "Print a secret to stdout", notes: &[], example: "vault get API_KEY" },
+    CommandSpec { kind: CommandKind::Rm, name: "rm", arguments: CommandArguments::SecretName, usage_exit: UsageExit::LegacyFailure, description: "Delete a secret", notes: &[], example: "vault rm API_KEY" },
+    CommandSpec { kind: CommandKind::Ls, name: "ls", arguments: CommandArguments::None, usage_exit: UsageExit::LegacyFailure, description: "List stored secret names", notes: &[], example: "vault ls" },
+    CommandSpec { kind: CommandKind::Purge, name: "purge", arguments: CommandArguments::None, usage_exit: UsageExit::LegacyFailure, description: "Delete every secret vault manages", notes: &[], example: "vault purge" },
+    CommandSpec { kind: CommandKind::Unlock, name: "unlock", arguments: CommandArguments::LeaseDuration, usage_exit: UsageExit::Usage, description: "Keep this store's identity cached until DURATION from now; authenticates unless it is already cached", notes: &[
+        "Reads do not extend or shorten the lease; at its deadline the identity is dropped",
+        "A later unlock replaces the deadline; prints unlocked lease EXPIRY; usage errors exit 2",
+    ], example: "vault unlock --for 8h" },
+    CommandSpec { kind: CommandKind::Lock, name: "lock", arguments: CommandArguments::None, usage_exit: UsageExit::LegacyFailure, description: "Remove this store's cached identity, including a lease", notes: &[], example: "vault lock" },
+    CommandSpec { kind: CommandKind::Status, name: "status", arguments: CommandArguments::None, usage_exit: UsageExit::Usage, description: "Print this store's identity cache state without authenticating", notes: &[
+        "Prints locked (exit 1), unlocked idle EXPIRY or unlocked lease EXPIRY (exit 0)",
+        "EXPIRY is UTC, such as 2026-12-14T18:00:00Z; each read moves an idle EXPIRY",
+        "Exits 2 on a usage error or when the state cannot be read",
+    ], example: "vault status" },
     #[cfg(target_os = "macos")]
-    CommandSpec { kind: CommandKind::Recover, name: "recover", argument: None, description: "Rewrap the age identity with a new Secure Enclave key", example: "vault recover" },
+    CommandSpec { kind: CommandKind::Recover, name: "recover", arguments: CommandArguments::None, usage_exit: UsageExit::LegacyFailure, description: "Rewrap the age identity with a new Secure Enclave key", notes: &[], example: "vault recover" },
 ];
 
 const EXEC_EXAMPLE: &str = "vault API_KEY RUST_LOG=debug -- cargo run";
@@ -90,6 +142,8 @@ extern "C" fn remember_signal(signal: i32) {
 #[derive(Debug)]
 enum CliError {
     InvalidInput(String),
+    Usage(String),
+    StatusUnavailable(String),
     Storage(String),
     Io {
         operation: &'static str,
@@ -132,7 +186,10 @@ enum CliError {
 impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidInput(message) | Self::Storage(message) => f.write_str(message),
+            Self::InvalidInput(message)
+            | Self::Usage(message)
+            | Self::StatusUnavailable(message)
+            | Self::Storage(message) => f.write_str(message),
             Self::Io { operation, source } => write!(f, "vault: {operation} failed: {source}"),
             Self::Spawn(source) => write!(f, "vault: failed to spawn command: {source}"),
             Self::Wait { source, kill, reap } => {
@@ -205,6 +262,8 @@ impl std::error::Error for CliError {
             Self::TerminalReadAndPromptOutput { read, .. } => Some(read),
             Self::SignalSetup { source, .. } => Some(source),
             Self::InvalidInput(_)
+            | Self::Usage(_)
+            | Self::StatusUnavailable(_)
             | Self::Storage(_)
             | Self::InvalidUtf8
             | Self::InputTooLarge(_)
@@ -213,14 +272,38 @@ impl std::error::Error for CliError {
     }
 }
 
+impl CliError {
+    fn exit_code(&self) -> ExitCode {
+        match self {
+            Self::Interrupted(signal) => ExitCode::from((128 + signal) as u8),
+            Self::Usage(_) => ExitCode::from(USAGE_EXIT),
+            Self::StatusUnavailable(_) => ExitCode::from(STATUS_UNAVAILABLE_EXIT),
+            Self::InvalidInput(_)
+            | Self::Storage(_)
+            | Self::Io { .. }
+            | Self::Spawn(_)
+            | Self::Wait { .. }
+            | Self::TerminalSettings { .. }
+            | Self::TerminalReadAndRestore { .. }
+            | Self::TerminalReadAndPromptOutput { .. }
+            | Self::SignalSetup { .. }
+            | Self::SignalRestore(_)
+            | Self::TerminalReadAndSignalRestore { .. }
+            | Self::SignalSuspend(_)
+            | Self::InvalidUtf8
+            | Self::InputTooLarge(_) => ExitCode::FAILURE,
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(&args) {
         Ok(status) => status,
-        Err(CliError::Interrupted(signal)) => ExitCode::from((128 + signal) as u8),
+        Err(error @ CliError::Interrupted(_)) => error.exit_code(),
         Err(error) => {
             let _ = writeln!(io::stderr().lock(), "{error}");
-            ExitCode::FAILURE
+            error.exit_code()
         }
     }
 }
@@ -237,7 +320,7 @@ fn run(args: &[String]) -> Result<ExitCode, CliError> {
     }
     if let Some(spec) = COMMANDS.iter().find(|spec| spec.name == args[0]) {
         let rest = &args[1..];
-        if spec.argument.is_none() && rest.len() == 1 && matches!(rest[0].as_str(), "-h" | "--help") {
+        if spec.arguments != CommandArguments::SecretName && rest.len() == 1 && matches!(rest[0].as_str(), "-h" | "--help") {
             write_command_help(spec)?;
             return Ok(ExitCode::SUCCESS);
         }
@@ -249,7 +332,9 @@ fn run(args: &[String]) -> Result<ExitCode, CliError> {
             CommandKind::Rm => cmd_rm(rest)?,
             CommandKind::Ls => cmd_ls(rest)?,
             CommandKind::Purge => cmd_purge(rest)?,
+            CommandKind::Unlock => cmd_unlock(rest)?,
             CommandKind::Lock => cmd_lock(rest)?,
+            CommandKind::Status => return cmd_status(rest),
             #[cfg(target_os = "macos")]
             CommandKind::Recover => cmd_recover(rest)?,
         }
@@ -264,17 +349,29 @@ fn run(args: &[String]) -> Result<ExitCode, CliError> {
 }
 
 fn validate_command(spec: &CommandSpec, args: &[String]) -> Result<(), CliError> {
-    if spec.argument.is_some() {
-        require_exact_name(args, spec.name).map(|_| ())
-    } else {
-        require_no_args(args, spec.name)
+    let result = match spec.arguments {
+        CommandArguments::SecretName => require_exact_name(args, spec.name).map(|_| ()),
+        CommandArguments::None => require_no_args(args, spec.name),
+        CommandArguments::LeaseDuration => parse_unlock_args(args).map(|_| ()),
+    };
+    match (result, spec.usage_exit) {
+        (Err(CliError::InvalidInput(message)), UsageExit::Usage) => {
+            Err(CliError::Usage(format!("{message} (see vault {} --help)", spec.name)))
+        }
+        (result, UsageExit::Usage | UsageExit::LegacyFailure) => result,
     }
 }
 
 fn command_reference(spec: &CommandSpec) -> String {
-    let argument = spec.argument.map_or(String::new(), |name| format!(" <{name}>"));
-    let detail = spec.argument.map_or("".to_owned(), |name| format!("    {name}: required secret name\n"));
-    format!("  vault {}{}\n    {}\n{}", spec.name, argument, spec.description, detail)
+    let notes: String = spec.notes.iter().map(|note| format!("    {note}\n")).collect();
+    format!(
+        "  vault {}{}\n    {}\n{}{}",
+        spec.name,
+        spec.arguments.usage(),
+        spec.description,
+        spec.arguments.detail(),
+        notes
+    )
 }
 
 fn write_command_help(spec: &CommandSpec) -> Result<(), CliError> {
@@ -393,6 +490,76 @@ fn cmd_lock(args: &[String]) -> Result<(), CliError> {
         storage::CacheClearResult::Cleared => write_stdout(b"identity cache cleared\n"),
         storage::CacheClearResult::AlreadyClear => write_stdout(b"identity cache already clear\n"),
     }
+}
+
+fn cmd_unlock(args: &[String]) -> Result<(), CliError> {
+    let lease = parse_unlock_args(args)?;
+    let deadline = unlock_store(lease)?;
+    write_stdout(format!("{}\n", CacheState::Unlocked(CacheExpiry::Lease { deadline })).as_bytes())
+}
+
+#[cfg(target_os = "macos")]
+fn unlock_store(lease: LeaseDuration) -> Result<UtcTime, CliError> {
+    storage::unlock_for(lease).map_err(CliError::Storage)
+}
+
+#[cfg(target_os = "linux")]
+fn unlock_store(lease: LeaseDuration) -> Result<UtcTime, CliError> {
+    storage::unlock_for(lease, prompt_master_passphrase).map_err(CliError::Storage)
+}
+
+fn parse_unlock_args(args: &[String]) -> Result<LeaseDuration, CliError> {
+    let mut lease = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let value = match arg.strip_prefix("--for=") {
+            Some(value) => value,
+            None if arg == "--for" => args
+                .next()
+                .map(String::as_str)
+                .ok_or_else(|| unlock_usage_error("--for requires a DURATION"))?,
+            None => return Err(unlock_usage_error(&format!("unexpected argument '{arg}'"))),
+        };
+        if lease.is_some() {
+            return Err(unlock_usage_error("--for may be given only once"));
+        }
+        let parsed = LeaseDuration::parse(value)
+            .map_err(|error| unlock_usage_error(&lease_duration_problem(value, error)))?;
+        lease = Some(parsed);
+    }
+    lease.ok_or_else(|| unlock_usage_error("missing --for DURATION"))
+}
+
+fn lease_duration_problem(value: &str, error: LeaseDurationError) -> String {
+    match error {
+        LeaseDurationError::Malformed => format!(
+            "invalid DURATION '{value}'; expected hours and minutes such as {LEASE_DURATION_FORMS}"
+        ),
+        LeaseDurationError::Zero => format!("DURATION '{value}' must be longer than zero"),
+        LeaseDurationError::ExceedsMaximum => format!(
+            "DURATION '{value}' exceeds the {}h maximum",
+            MAX_LEASE.as_secs() / 3600
+        ),
+    }
+}
+
+fn unlock_usage_error(problem: &str) -> CliError {
+    CliError::Usage(format!("vault: unlock: {problem} (see vault unlock --help)"))
+}
+
+fn cmd_status(args: &[String]) -> Result<ExitCode, CliError> {
+    if !args.is_empty() {
+        return Err(CliError::Usage(
+            "vault: status takes no arguments (see vault status --help)".to_owned(),
+        ));
+    }
+    let state = storage::identity_cache_state().map_err(CliError::StatusUnavailable)?;
+    write_stdout(format!("{state}\n").as_bytes())
+        .map_err(|error| CliError::StatusUnavailable(error.to_string()))?;
+    Ok(match state {
+        CacheState::Locked => ExitCode::from(STATUS_LOCKED_EXIT),
+        CacheState::Unlocked(_) => ExitCode::SUCCESS,
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -1340,14 +1507,14 @@ mod tests {
 
     #[test]
     fn help_examples_parse_without_running_commands() {
-        use super::{COMMANDS, EXEC_EXAMPLE, parse_exec_args, validate_command};
+        use super::{COMMANDS, CommandArguments, EXEC_EXAMPLE, parse_exec_args, validate_command};
         for spec in COMMANDS {
             let words: Vec<String> = spec.example.split_whitespace().map(str::to_owned).collect();
             assert_eq!(words[0], "vault");
             let parsed = COMMANDS.iter().find(|entry| entry.name == words[1]).unwrap();
             assert_eq!(parsed.kind, spec.kind);
             validate_command(parsed, &words[2..]).unwrap();
-            if spec.argument.is_some() {
+            if spec.arguments == CommandArguments::SecretName {
                 for flag in ["-h", "--help"] {
                     validate_command(spec, &[flag.to_owned()]).unwrap();
                 }

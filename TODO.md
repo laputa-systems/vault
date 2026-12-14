@@ -51,9 +51,8 @@ Next: 9
 ### VLT-8 · P3 · Linux keyring cache assertions lack host qualification
 
 - **Area:** Linux cache testing
-- **Where:** src/linux.rs:1336, src/linux.rs:1462, AGENTS.md verification
-- **Problem:** The container kernel denies keyring access, so permission, expiry, refresh, revocation and cache-scope assertions were not exercised there; a regression could remain undetected.
-- **Recommendation:** On a Linux host with a usable session keyring and readable /proc/keys, run the documented owner boundary test and verify the cache-scope assertions execute.
+- **Where:** src/linux.rs identity_cache_permissions_expiry_refresh_and_revocation_are_enforced, identity_cache_lease_outlives_reads_replaces_its_deadline_and_ends_without_an_idle_copy and cache_clear_is_store_scoped_and_recipient_replacement_does_not_hide_stale_cache; AGENTS.md verification
+- **Problem:** The CI container denies keyctl and masks `/proc/keys`, so permission, expiry, refresh, lease, revocation and cache-scope assertions skip there; a regression could remain undetected.
+- **Recommendation:** Run `CI=true cargo test identity_cache_ -- --test-threads=1` and `CI=true cargo test cache_clear_is_store_scoped -- --nocapture` in the builder image started with `--security-opt seccomp=unconfined --security-opt systempaths=unconfined`, which exposes the VM kernel keyring and `/proc/keys`; also run them once on a Linux host login session, whose session keyring differs from a container's.
 - **Fix with:** none
 - **Effort:** S
-
