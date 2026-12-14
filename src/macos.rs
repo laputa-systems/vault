@@ -2419,18 +2419,44 @@ mod tests {
         }
     }
 
-fn serve_test_cache(
+    struct TestCacheDaemon<T> {
+        socket: PathBuf,
+        thread: Option<std::thread::JoinHandle<T>>,
+    }
+
+    impl<T> TestCacheDaemon<T> {
+        fn finish(mut self) -> T {
+            self.thread.take().unwrap().join().unwrap()
+        }
+    }
+
+    impl<T> Drop for TestCacheDaemon<T> {
+        fn drop(&mut self) {
+            let Some(thread) = self.thread.take() else {
+                return;
+            };
+            let _ = clear_identity_cache_at(&self.socket);
+            let joined = thread.join();
+            if !std::thread::panicking() {
+                assert!(joined.is_ok(), "test identity cache daemon at {} panicked", self.socket.display());
+            }
+        }
+    }
+
+    fn serve_test_cache(
         socket: &std::path::Path,
         identity: &age::x25519::Identity,
         ttl: std::time::Duration,
-    ) {
+    ) -> TestCacheDaemon<()> {
         let connect = socket.to_path_buf();
         let recipient_text = identity.to_public().to_string();
         let identity = age::x25519::Identity::from_str(identity.to_string().expose_secret()).unwrap();
-        std::thread::spawn(move || {
+        let thread = std::thread::spawn(move || {
             serve_cache(&connect, recipient_text, identity, ttl).unwrap();
         });
+        let daemon = TestCacheDaemon { socket: socket.to_path_buf(), thread: Some(thread) };
         wait_for_daemon(socket);
+        daemon
     }
 
     fn wait_until_socket_is_removed(socket: &std::path::Path, limit: std::time::Duration) {
@@ -2490,13 +2516,42 @@ fn serve_test_cache(
     }
 
     #[test]
+    fn cache_daemon_rejects_out_of_range_leases_and_mismatched_identities_without_changing_its_policy() {
+        use std::io::Write;
+        let test_dir = TestDir::new();
+        let socket = test_dir.path().join("cache.sock");
+        let identity = age::x25519::Identity::generate();
+        let recipient = identity.to_public();
+        let secret = identity.to_string();
+        let _daemon = serve_test_cache(&socket, &identity, std::time::Duration::from_secs(30));
+        let send = |line: String| {
+            let mut stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+            stream.write_all(format!("{line}\n").as_bytes()).unwrap();
+            read_cache_line(&mut stream).unwrap().to_vec()
+        };
+        for seconds in ["0", "86401", "18446744073709551616", "1h", "+60", "-1", ""] {
+            let reply = send(format!("v2 lease {seconds} {recipient} {}", secret.expose_secret()));
+            assert_eq!(reply, b"err invalid lease", "{seconds:?}");
+        }
+        let other = age::x25519::Identity::generate();
+        let reply = send(format!("v2 lease 3600 {recipient} {}", other.to_string().expose_secret()));
+        assert_eq!(reply, b"err invalid identity");
+        assert!(
+            matches!(query_cache_state(&socket, &recipient).unwrap(), CacheState::Unlocked(CacheExpiry::Idle { .. })),
+            "a rejected lease must leave the idle cache in place"
+        );
+        assert!(send(format!("v2 lease 86400 {recipient} {}", secret.expose_secret())).starts_with(b"ok "));
+        assert!(matches!(query_cache_state(&socket, &recipient).unwrap(), CacheState::Unlocked(CacheExpiry::Lease { .. })));
+    }
+
+    #[test]
     fn identity_cache_lease_outlives_idle_expiry_and_ends_at_its_deadline() {
         let test_dir = TestDir::new();
         let socket = test_dir.path().join("cache.sock");
         let identity = age::x25519::Identity::generate();
         let recipient = identity.to_public();
         let idle_ttl = std::time::Duration::from_millis(200);
-        serve_test_cache(&socket, &identity, idle_ttl);
+        let _daemon = serve_test_cache(&socket, &identity, idle_ttl);
 
         let deadline = request_lease(&socket, &recipient, &identity, LeaseDuration::from_secs(3).unwrap())
             .unwrap()
@@ -2520,7 +2575,7 @@ fn serve_test_cache(
         let socket = test_dir.path().join("cache.sock");
         let identity = age::x25519::Identity::generate();
         let recipient = identity.to_public();
-        serve_test_cache(&socket, &identity, std::time::Duration::from_secs(30));
+        let _daemon = serve_test_cache(&socket, &identity, std::time::Duration::from_secs(30));
         let lease = |text: &str| {
             request_lease(&socket, &recipient, &identity, LeaseDuration::parse(text).unwrap())
                 .unwrap()
@@ -2559,7 +2614,7 @@ fn serve_test_cache(
 
         let long_lived = test_dir.path().join("idle.sock");
         let ttl = std::time::Duration::from_secs(15 * 60);
-        serve_test_cache(&long_lived, &identity, ttl);
+        let _long_lived_daemon = serve_test_cache(&long_lived, &identity, ttl);
         let before = UtcTime::now().unwrap();
         match query_cache_state(&long_lived, &recipient).unwrap() {
             CacheState::Unlocked(CacheExpiry::Idle { expires_at }) => {
@@ -2572,7 +2627,7 @@ fn serve_test_cache(
         assert_eq!(clear_identity_cache_at(&long_lived).unwrap(), CacheClearResult::Cleared);
 
         let short_lived = test_dir.path().join("short.sock");
-        serve_test_cache(&short_lived, &identity, std::time::Duration::from_millis(300));
+        let _short_lived_daemon = serve_test_cache(&short_lived, &identity, std::time::Duration::from_millis(300));
         let started = std::time::Instant::now();
         while query_cache_state(&short_lived, &recipient).unwrap() != CacheState::Locked {
             assert!(started.elapsed() < std::time::Duration::from_secs(5), "status queries kept an idle cache alive");
@@ -2584,13 +2639,14 @@ fn serve_test_cache(
     fn serve_legacy_cache(
         socket: &std::path::Path,
         identity: &age::x25519::Identity,
-    ) -> std::thread::JoinHandle<Vec<Vec<u8>>> {
+    ) -> TestCacheDaemon<Vec<Vec<u8>>> {
         use std::io::Write;
         let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        let owner = socket.to_path_buf();
         let socket = socket.to_path_buf();
         let recipient = identity.to_public().to_string();
         let secret = identity.to_string().expose_secret().to_owned();
-        std::thread::spawn(move || {
+        let thread = std::thread::spawn(move || {
             let mut requests = Vec::new();
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
@@ -2610,7 +2666,8 @@ fn serve_test_cache(
                 stream.write_all(&reply).unwrap();
             }
             requests
-        })
+        });
+        TestCacheDaemon { socket: owner, thread: Some(thread) }
     }
 
     #[test]
@@ -2625,26 +2682,26 @@ fn serve_test_cache(
 
         let legacy = serve_legacy_cache(&socket, &identity);
         assert_eq!(query_cache_state(&socket, &recipient).unwrap(), CacheState::Locked);
-        assert_eq!(legacy.join().unwrap(), [format!("v2 status {recipient}").into_bytes(), b"lock".to_vec()]);
+        assert_eq!(legacy.finish(), [format!("v2 status {recipient}").into_bytes(), b"lock".to_vec()]);
         assert!(!socket.exists());
 
         let legacy = serve_legacy_cache(&socket, &identity);
         assert!(fetch_cached_identity(&socket, &recipient).unwrap().is_none());
-        assert_eq!(legacy.join().unwrap().last().unwrap(), b"lock");
+        assert_eq!(legacy.finish().last().unwrap(), b"lock");
 
         let legacy = serve_legacy_cache(&socket, &identity);
         assert_eq!(request_lease(&socket, &recipient, &identity, lease).unwrap(), None);
-        assert_eq!(legacy.join().unwrap().last().unwrap(), b"lock");
+        assert_eq!(legacy.finish().last().unwrap(), b"lock");
 
         let legacy = serve_legacy_cache(&socket, &identity);
         assert!(matches!(put_cached_identity(&socket, &recipient, &identity).unwrap(), PutOutcome::NoDaemon));
-        assert_eq!(legacy.join().unwrap().last().unwrap(), b"lock");
+        assert_eq!(legacy.finish().last().unwrap(), b"lock");
 
         let legacy = serve_legacy_cache(&socket, &identity);
         assert_eq!(clear_identity_cache_at(&socket).unwrap(), CacheClearResult::Cleared);
-        assert_eq!(legacy.join().unwrap(), [b"lock".to_vec()]);
+        assert_eq!(legacy.finish(), [b"lock".to_vec()]);
 
-        serve_test_cache(&socket, &identity, std::time::Duration::from_secs(30));
+        let _daemon = serve_test_cache(&socket, &identity, std::time::Duration::from_secs(30));
         let mut legacy_client = std::os::unix::net::UnixStream::connect(&socket).unwrap();
         legacy_client.write_all(format!("get {recipient}\n").as_bytes()).unwrap();
         assert_eq!(read_cache_line(&mut legacy_client).unwrap().as_slice(), UNKNOWN_REQUEST_REPLY);
