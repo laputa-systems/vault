@@ -39,6 +39,28 @@ vault API_KEY DATABASE_URL RUST_LOG=debug -- cargo run
 `vault` starts the command without a shell. The child inherits the current
 environment and standard streams, and vault returns the child's exit status.
 
+## Unlock for unattended work
+
+```sh
+vault unlock --for 8h
+vault status
+vault lock
+```
+
+`unlock --for DURATION` authenticates unless the identity is already cached,
+then keeps this store's identity cached until the deadline it prints, such as
+`unlocked lease 2026-12-14T18:00:00Z`. Reads during the lease neither extend
+nor shorten it. At the deadline vault drops the identity, and the next read
+authenticates again. DURATION is hours, minutes, or hours then minutes, such as
+`30m`, `8h` or `1h30m`, and at most `24h`. A later `unlock` replaces the
+deadline, and `vault lock` ends the lease.
+
+`status` prints one line without authenticating: `locked`,
+`unlocked idle EXPIRY` or `unlocked lease EXPIRY`, where EXPIRY is a UTC time.
+Each read moves an idle EXPIRY. `status` exits 0 when unlocked, 1 when locked,
+and 2 when the state cannot be read. `unlock` and `status` exit 2 on usage
+errors.
+
 ## macOS storage and recovery
 
 Secrets use age encryption with an X25519 identity wrapped by a Secure
@@ -57,8 +79,11 @@ from the age store.
 
 The first read asks for device-owner authentication. After unlocking, vault
 caches the decrypted identity in a per-store background daemon. The cache
-expires after 15 minutes of inactivity. `vault lock` clears this store's cached
-identity.
+expires after 15 minutes of inactivity. During a lease the daemon keeps the
+identity until the lease deadline instead. `vault lock` clears this store's
+cached identity and any lease. A cache daemon started by an older vault does
+not understand the current cache protocol, so the first command that reaches it
+stops it, and the next read asks for authentication again.
 
 ## Linux storage and recovery
 
@@ -66,13 +91,15 @@ Linux encrypts secrets with age and protects the identity with a master
 passphrase. The first stored secret asks you to create and confirm the
 passphrase. The first read asks for it. After unlocking, vault caches the
 identity in the Linux user-session keyring. The cache expires after 15 minutes
-of inactivity. Losing the passphrase makes that store unrecoverable.
+of inactivity. A lease stores the identity under a separate key whose kernel
+timeout is the lease deadline, and reads during the lease do not refresh it.
+Losing the passphrase makes that store unrecoverable.
 
 The default store is `$HOME/.local/share/vault`, or `$XDG_DATA_HOME/vault` when
 `XDG_DATA_HOME` is absolute. Back up the complete directory and retain the
 passphrase separately. `vault lock` removes this store's cached identity from
-the user-session keyring. Replacing or rewrapping `identity.age` does not
-revoke an identity already in the cache.
+the user-session keyring, including a lease. Replacing or rewrapping
+`identity.age` does not revoke an identity already in the cache.
 
 ## Limits
 
@@ -83,6 +110,9 @@ copy the opaque sidecar and request its own device-owner authentication. Within
 without authenticating. On Linux, the user-session keyring is shared across
 independent sessions for the same UID. A process with access can read and
 retain the complete decrypted identity beyond its 15-minute keyring timeout.
+A lease widens this window on both platforms: until its deadline, up to 24
+hours, any same-user process can read the cached identity without
+authenticating, whether or not vault is in use.
 `vault lock` removes the store's cached identity but cannot erase copies
 already made or guarantee physical erasure. A same-user process with write
 access to the store can replace the public recipient. A later write uses a cached

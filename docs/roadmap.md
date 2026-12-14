@@ -4,4 +4,6 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-No active campaign. Open work is the [backlog](../TODO.md).
+No active campaign. The unlock lease (`vault unlock --for`, `vault status`) is
+complete on branch `feat/unlock-lease` and awaits review and merge. Open work is
+the [backlog](../TODO.md).
