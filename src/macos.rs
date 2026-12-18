@@ -2529,7 +2529,8 @@ mod tests {
             stream.write_all(format!("{line}\n").as_bytes()).unwrap();
             read_cache_line(&mut stream).unwrap().to_vec()
         };
-        for seconds in ["0", "86401", "18446744073709551616", "1h", "+60", "-1", ""] {
+        let over_maximum = (crate::cache::MAX_LEASE.as_secs() + 1).to_string();
+        for seconds in ["0", over_maximum.as_str(), "18446744073709551616", "1h", "+60", "-1", ""] {
             let reply = send(format!("v2 lease {seconds} {recipient} {}", secret.expose_secret()));
             assert_eq!(reply, b"err invalid lease", "{seconds:?}");
         }
@@ -2540,7 +2541,8 @@ mod tests {
             matches!(query_cache_state(&socket, &recipient).unwrap(), CacheState::Unlocked(CacheExpiry::Idle { .. })),
             "a rejected lease must leave the idle cache in place"
         );
-        assert!(send(format!("v2 lease 86400 {recipient} {}", secret.expose_secret())).starts_with(b"ok "));
+        let maximum = crate::cache::MAX_LEASE.as_secs();
+        assert!(send(format!("v2 lease {maximum} {recipient} {}", secret.expose_secret())).starts_with(b"ok "));
         assert!(matches!(query_cache_state(&socket, &recipient).unwrap(), CacheState::Unlocked(CacheExpiry::Lease { .. })));
     }
 
