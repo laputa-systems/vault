@@ -380,11 +380,11 @@ fn unlock_and_status_usage_errors_exit_2_before_reading_the_store() {
         (&["unlock", "--for"], "--for requires a DURATION"),
         (&["unlock", "8h"], "unexpected argument '8h'"),
         (&["unlock", "--bogus"], "unexpected argument '--bogus'"),
-        (&["unlock", "--for", "90"], "invalid DURATION '90'; expected hours and minutes such as 30m, 8h or 1h30m"),
-        (&["unlock", "--for", "1d"], "invalid DURATION '1d'; expected hours and minutes such as 30m, 8h or 1h30m"),
+        (&["unlock", "--for", "90"], "invalid DURATION '90'; expected days, hours and minutes such as 30m, 8h, 1h30m or 7d"),
+        (&["unlock", "--for", "1w"], "invalid DURATION '1w'; expected days, hours and minutes such as 30m, 8h, 1h30m or 7d"),
         (&["unlock", "--for", "0m"], "DURATION '0m' must be longer than zero"),
-        (&["unlock", "--for", "25h"], "DURATION '25h' exceeds the 24h maximum"),
-        (&["unlock", "--for=24h1m"], "DURATION '24h1m' exceeds the 24h maximum"),
+        (&["unlock", "--for", "31d"], "DURATION '31d' exceeds the 30d maximum"),
+        (&["unlock", "--for=30d1m"], "DURATION '30d1m' exceeds the 30d maximum"),
         (&["unlock", "--for", "8h", "--for", "1h"], "--for may be given only once"),
         (&["unlock", "--for", "8h", "extra"], "unexpected argument 'extra'"),
     ] {
@@ -444,7 +444,7 @@ fn help_documents_the_lease_grammar_maximum_status_lines_and_exit_codes() {
     let help = String::from_utf8(vault(&["--help"]).unwrap().stdout).unwrap();
     for fragment in [
         "  vault unlock --for <DURATION>\n",
-        "    DURATION: required; hours and minutes such as 30m, 8h or 1h30m, at most 24h\n",
+        "    DURATION: required; days, hours and minutes such as 30m, 8h, 1h30m or 7d, at most 30d\n",
         "Reads do not extend or shorten the lease; at its deadline the identity is dropped",
         "  vault lock\n    Remove this store's cached identity, including a lease\n",
         "  vault status\n    Print this store's identity cache state without authenticating\n",

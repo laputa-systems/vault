@@ -51,8 +51,8 @@ vault lock
 then keeps this store's identity cached until the deadline it prints, such as
 `unlocked lease 2026-12-14T18:00:00Z`. Reads during the lease neither extend
 nor shorten it. At the deadline vault drops the identity, and the next read
-authenticates again. DURATION is hours, minutes, or hours then minutes, such as
-`30m`, `8h` or `1h30m`, and at most `24h`. A later `unlock` replaces the
+authenticates again. DURATION is days, hours and minutes in that order, each optional,
+such as `30m`, `8h`, `1h30m` or `7d`, and at most `30d`. A later `unlock` replaces the
 deadline, and `vault lock` ends the lease.
 
 `status` prints one line without authenticating: `locked`,
@@ -110,8 +110,8 @@ copy the opaque sidecar and request its own device-owner authentication. Within
 without authenticating. On Linux, the user-session keyring is shared across
 independent sessions for the same UID. A process with access can read and
 retain the complete decrypted identity beyond its 15-minute keyring timeout.
-A lease widens this window on both platforms: until its deadline, up to 24
-hours, any same-user process can read the cached identity without
+A lease widens this window on both platforms: until its deadline, up to 30
+days, any same-user process can read the cached identity without
 authenticating, whether or not vault is in use.
 `vault lock` removes the store's cached identity but cannot erase copies
 already made or guarantee physical erasure. A same-user process with write

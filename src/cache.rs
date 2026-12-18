@@ -1,8 +1,8 @@
 use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub(crate) const MAX_LEASE: Duration = Duration::from_secs(24 * 60 * 60);
-pub(crate) const LEASE_DURATION_FORMS: &str = "30m, 8h or 1h30m";
+pub(crate) const MAX_LEASE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+pub(crate) const LEASE_DURATION_FORMS: &str = "30m, 8h, 1h30m or 7d";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LeaseDuration(Duration);
@@ -16,23 +16,25 @@ pub(crate) enum LeaseDurationError {
 
 impl LeaseDuration {
     pub(crate) fn parse(text: &str) -> Result<Self, LeaseDurationError> {
-        let (hours, rest) = match text.split_once('h') {
-            Some((hours, rest)) => (Some(parse_count(hours)?), rest),
-            None => (None, text),
-        };
-        let minutes = match (rest.strip_suffix('m'), hours) {
-            (Some(minutes), _) => parse_count(minutes)?,
-            (None, Some(_)) if rest.is_empty() => 0,
-            (None, _) => return Err(LeaseDurationError::Malformed),
-        };
-        if hours.is_some() && minutes >= 60 {
+        let mut rest = text;
+        let mut seconds: u64 = 0;
+        let mut larger = false;
+        for (unit, scale, limit_below_larger) in [('d', 24 * 60 * 60, None), ('h', 60 * 60, Some(24)), ('m', 60, Some(60))] {
+            let Some((count, tail)) = rest.split_once(unit) else { continue };
+            let count = parse_count(count)?;
+            if larger && limit_below_larger.is_some_and(|limit| count >= limit) {
+                return Err(LeaseDurationError::Malformed);
+            }
+            seconds = count
+                .checked_mul(scale)
+                .and_then(|part| seconds.checked_add(part))
+                .ok_or(LeaseDurationError::ExceedsMaximum)?;
+            larger = true;
+            rest = tail;
+        }
+        if !larger || !rest.is_empty() {
             return Err(LeaseDurationError::Malformed);
         }
-        let seconds = hours
-            .unwrap_or(0)
-            .checked_mul(60 * 60)
-            .and_then(|hours| minutes.checked_mul(60).and_then(|minutes| hours.checked_add(minutes)))
-            .ok_or(LeaseDurationError::ExceedsMaximum)?;
         Self::from_secs(seconds)
     }
 
@@ -148,17 +150,26 @@ mod tests {
             ("24h", 86_400),
             ("23h59m", 86_340),
             ("1440m", 86_400),
+            ("1d", 86_400),
+            ("7d", 7 * 86_400),
+            ("1d12h", 129_600),
+            ("1d30m", 88_200),
+            ("2d6h30m", 2 * 86_400 + 6 * 3_600 + 30 * 60),
+            ("29d23h59m", 30 * 86_400 - 60),
+            ("30d", 30 * 86_400),
+            ("720h", 30 * 86_400),
+            ("43200m", 30 * 86_400),
         ] {
             assert_eq!(LeaseDuration::parse(text).map(LeaseDuration::as_secs), Ok(seconds), "{text}");
         }
-        assert_eq!(MAX_LEASE.as_secs(), 86_400);
+        assert_eq!(MAX_LEASE.as_secs(), 30 * 86_400);
     }
 
     #[test]
     fn lease_duration_rejects_other_forms_zero_and_more_than_the_maximum() {
         for text in [
             "", "h", "m", "hm", "1", "90", "1h30", "1hm", "1h1h", "1m30m", "1h60m", "1H", "30M",
-            "1d", "30s", "1.5h", "-1h", "+1h", " 1h", "1h ", "1h 30m", "m30", "h1", "1h30m0s",
+            "d", "1D", "1d1d", "1h1d", "1m1d", "1d24h", "1d60m", "30s", "1.5h", "-1h", "+1h", " 1h", "1h ", "1h 30m", "m30", "h1", "1h30m0s",
             "１h",
         ] {
             assert_eq!(LeaseDuration::parse(text), Err(LeaseDurationError::Malformed), "{text:?}");
@@ -166,7 +177,7 @@ mod tests {
         for text in ["0m", "0h", "0h0m", "00m"] {
             assert_eq!(LeaseDuration::parse(text), Err(LeaseDurationError::Zero), "{text}");
         }
-        for text in ["25h", "24h1m", "1441m", "99999999999999999999h", "18446744073709551615m"] {
+        for text in ["31d", "30d1m", "721h", "43201m", "99999999999999999999d", "18446744073709551615m"] {
             assert_eq!(LeaseDuration::parse(text), Err(LeaseDurationError::ExceedsMaximum), "{text}");
         }
     }
