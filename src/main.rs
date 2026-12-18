@@ -57,8 +57,8 @@ impl CommandArguments {
             Self::None => String::new(),
             Self::SecretName => "    NAME: required secret name\n".to_owned(),
             Self::LeaseDuration => format!(
-                "    DURATION: required; hours and minutes such as {LEASE_DURATION_FORMS}, at most {}h\n",
-                MAX_LEASE.as_secs() / 3600
+                "    DURATION: required; days, hours and minutes such as {LEASE_DURATION_FORMS}, at most {}d\n",
+                MAX_LEASE.as_secs() / 86_400
             ),
         }
     }
@@ -533,12 +533,12 @@ fn parse_unlock_args(args: &[String]) -> Result<LeaseDuration, CliError> {
 fn lease_duration_problem(value: &str, error: LeaseDurationError) -> String {
     match error {
         LeaseDurationError::Malformed => format!(
-            "invalid DURATION '{value}'; expected hours and minutes such as {LEASE_DURATION_FORMS}"
+            "invalid DURATION '{value}'; expected days, hours and minutes such as {LEASE_DURATION_FORMS}"
         ),
         LeaseDurationError::Zero => format!("DURATION '{value}' must be longer than zero"),
         LeaseDurationError::ExceedsMaximum => format!(
-            "DURATION '{value}' exceeds the {}h maximum",
-            MAX_LEASE.as_secs() / 3600
+            "DURATION '{value}' exceeds the {}d maximum",
+            MAX_LEASE.as_secs() / 86_400
         ),
     }
 }
