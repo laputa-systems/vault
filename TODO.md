@@ -1,7 +1,16 @@
 Prefix: VLT
-Next: 9
+Next: 10
 
 # Backlog: vault
+
+### VLT-9 · P3 · The macOS idle-cache expiry test fails on m1-max
+
+- **Area:** tests · macOS identity cache
+- **Where:** src/macos.rs `identity_cache_expires_after_inactivity` (the first `fetch_cached_identity` assertion)
+- **Problem:** The test serves a cache with a 100 ms idle timeout and asserts the first fetch still finds the identity. On m1-max (load average about 6, 2026-12-18) it failed in 4 of 6 runs with the 30-day lease change and in 3 of 3 on `b29edaf` before it, so it is a timing race in the test, not a cache regression; the hosted macOS runner passed it in release run 50370634416.
+- **Recommendation:** Prove expiry without racing the first read: hold the daemon's clock or start the idle window only after the first fetch, then assert expiry. Regression: run the test 50 times under `cpu-guard` load on m1-max with no failure.
+- **Fix with:** root-cause
+- **Effort:** S
 
 ### VLT-3 · P3 · Cross-Mac recovery has no end-to-end check
 
