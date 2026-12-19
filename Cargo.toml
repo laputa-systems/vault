@@ -5,14 +5,14 @@ edition = "2024"
 
 [dependencies]
 age = { version = "0.13.0", registry = "mycrates", default-features = false }
-rustix = { version = "1", features = ["fs", "process", "termios"] }
+rustix = { package = "laputa-rustix", registry = "mycrates", version = "1", features = ["fs", "process", "termios"] }
 zeroize = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-rustix = { version = "1", features = ["process", "stdio"] }
+rustix = { package = "laputa-rustix", registry = "mycrates", version = "1", features = ["process", "stdio"] }
 
 [profile.dev]
 debug = 0
