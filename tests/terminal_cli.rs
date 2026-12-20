@@ -100,6 +100,7 @@ mod unix_pty {
         stdin: Stdio,
     ) -> io::Result<Child> {
         let mut command = Command::new(executable);
+        command.env_clear().env("PATH", std::env::var_os("PATH").unwrap_or_default()).env("HOME", data_home);
         for (name, value) in environment {
             command.env(name, value);
         }
@@ -128,6 +129,7 @@ mod unix_pty {
     ) -> io::Result<Child> {
         let executable = env!("CARGO_BIN_EXE_vault");
         let mut command = Command::new(executable);
+        command.env_clear().env("PATH", std::env::var_os("PATH").unwrap_or_default()).env("HOME", data_home);
         command
             .args(args)
             .env("XDG_DATA_HOME", data_home)
@@ -711,6 +713,9 @@ mod unix_pty {
         denied(run(&["A", "B", "--", "sh", "-c", "printf SHOULD_NOT_RUN"]));
         assert_eq!(success(run(&["A", "--", "sh", "-c", "printf '%s' \"$A\""])), "value-a");
         assert_eq!(success(run(&["status", "A"])), a);
+        denied(run(&["unlock", "A", "MISSING", "--for", "2h"]));
+        assert_eq!(success(run(&["status", "A"])), a, "failed multi-key unlock must not mutate an existing lease");
+        assert_eq!(run(&["status", "MISSING"]).status.code(), Some(1));
 
         let b = success(authenticated(&home, &["unlock", "B", "--for", "2h"], None, &auth));
         assert!(b.starts_with("B: unlocked lease "));
@@ -732,11 +737,49 @@ mod unix_pty {
         success(authenticated(&home, &["isset", "A"], Some(b"recreated"), &auth));
         denied(run(&["get", "A"]));
         assert_eq!(success(run(&["get", "B"])), "replacement\n");
+
+        // A different store with an identically named key cannot use this store's lease.
+        let other = TestDataHome::new().unwrap();
+        let _other_revoke = Revoke(&other);
+        success(authenticated(&other, &["isset", "B"], Some(b"other-store"), &[
+            ("Create master passphrase: ", passphrase), ("Confirm master passphrase: ", passphrase)
+        ]));
+        denied(headless(&other, &["get", "B"]));
+        success(authenticated(&other, &["unlock", "B", "--for", "1h"], None, &auth));
+        assert_eq!(success(headless(&other, &["get", "B"])), "other-store\n");
+        assert_eq!(success(run(&["get", "B"])), "replacement\n");
+        success(headless(&other, &["lock"]));
+        assert_eq!(success(run(&["get", "B"])), "replacement\n");
+
         success(run(&["lock"]));
         denied(run(&["get", "B"]));
         assert_eq!(run(&["status"]).status.code(), Some(1));
         success(authenticated(&home, &["unlock", "A", "--for", "1h"], None, &auth));
         assert_eq!(success(run(&["get", "A"])), "recreated\n");
+        // Exercise daemon shutdown and stale socket restart without any real
+        // credentials or process outside this disposable store.
+        let socket = home.path().join("vault/leases.sock");
+        let stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        use std::os::fd::AsRawFd;
+        let mut peer = libc::ucred { pid: 0, uid: 0, gid: 0 };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: valid writable buffer for this test's own connected socket.
+        assert_eq!(unsafe { libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET,
+            libc::SO_PEERCRED, (&mut peer as *mut libc::ucred).cast(), &mut len) }, 0);
+        assert!(peer.pid > 1 && peer.pid != std::process::id() as libc::pid_t);
+        assert_eq!(peer.uid, unsafe { libc::geteuid() });
+        assert_eq!(unsafe { kill(peer.pid, libc::SIGKILL) }, 0);
+        drop(stream);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if run(&["status"]).status.code() == Some(1) { break; }
+            assert!(Instant::now() < deadline, "daemon did not exit");
+            thread::sleep(Duration::from_millis(10));
+        }
+        denied(run(&["get", "A"]));
+        success(authenticated(&home, &["unlock", "A", "--for", "1h"], None, &auth));
+        assert_eq!(success(run(&["get", "A"])), "recreated\n");
+
         success(run(&["purge"]));
         assert_eq!(run(&["status"]).status.code(), Some(1));
         denied(run(&["get", "A"]));

@@ -28,6 +28,7 @@ const TEMP_PREFIX: &str = ".tmp-";
 const PRIVATE_FILE_MODE: u32 = 0o600;
 const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
 const USER_SESSION_KEYRING: libc::c_int = -5;
+const KEYCTL_REVOKE: libc::c_long = 3;
 const KEYCTL_UNLINK: libc::c_long = 9;
 const KEYCTL_SEARCH: libc::c_long = 10;
 
@@ -144,6 +145,9 @@ fn set_secret_at(
     if let Some(store) = open_store(&data)? {
         let recipient = validate_store_for_write(&store)?;
         let identity = identity_for_existing_write(&data, &store, &recipient, prompt)?;
+        // Retire the legacy identity on authenticated writes as well as reads.
+        // A blocked kernel keyring must not prevent ordinary authenticated writes.
+        let _ = remove_cached_identity(&data);
         let public_key = identity.to_public();
         let ciphertext = encrypt_secret(&public_key, value)
             .map_err(|_| format!("vault: {name}: encryption failed"))?;
@@ -598,8 +602,31 @@ fn remove_cached_identity(
     let Some(keyring) = identity_cache_keyring(data_home)? else {
         return Ok(CacheClearResult::AlreadyClear);
     };
-    keyring_unlink(keyring, USER_SESSION_KEYRING)?;
-    Ok(CacheClearResult::Cleared)
+    // Revoke the old payloads, not just their directory link. A second reader
+    // may have retired them concurrently; an already-gone entry is success.
+    for description in [c"identity", c"lease"] {
+        if let Some(key) = search_keyring(keyring, c"user", description)? {
+            revoke_legacy_key(key)?;
+        }
+    }
+    match keyring_unlink(keyring, USER_SESSION_KEYRING) {
+        Ok(()) => Ok(CacheClearResult::Cleared),
+        Err(e) if cache_key_missing(&e) => Ok(CacheClearResult::AlreadyClear),
+        Err(e) => Err(e),
+    }
+}
+
+fn revoke_legacy_key(key: libc::c_int) -> Result<(), io::Error> {
+    // SAFETY: key is a kernel-issued ID; REVOKE only receives scalar arguments.
+    let result = unsafe {
+        libc::syscall(libc::SYS_keyctl, KEYCTL_REVOKE, key, 0 as libc::c_long,
+            0 as libc::c_long, 0 as libc::c_long)
+    };
+    match keyring_syscall_result(result) {
+        Ok(_) => Ok(()),
+        Err(e) if cache_key_missing(&e) => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 fn keyring_syscall_result(result: libc::c_long) -> Result<libc::c_long, io::Error> {
@@ -613,7 +640,7 @@ fn keyring_syscall_result(result: libc::c_long) -> Result<libc::c_long, io::Erro
 fn cache_key_missing(error: &io::Error) -> bool {
     matches!(
         error.raw_os_error(),
-        Some(libc::ENOKEY) | Some(libc::ENOENT) | Some(libc::EKEYEXPIRED)
+        Some(libc::ENOKEY) | Some(libc::ENOENT) | Some(libc::EKEYEXPIRED) | Some(libc::EKEYREVOKED)
     )
 }
 
@@ -1129,18 +1156,30 @@ mod tests {
             };
             let id = libc::c_int::try_from(keyring_syscall_result(result).unwrap()).unwrap();
             let fake = b"synthetic legacy payload";
-            let result = unsafe {
-                libc::syscall(libc::SYS_add_key, c"user".as_ptr(), c"identity".as_ptr(),
-                    fake.as_ptr(), fake.len(), id)
-            };
-            keyring_syscall_result(result).unwrap();
+            for description in [c"identity", c"lease"] {
+                // SAFETY: synthetic fixture, valid pointers for the duration of the call.
+                let result = unsafe {
+                    libc::syscall(libc::SYS_add_key, c"user".as_ptr(), description.as_ptr(),
+                        fake.as_ptr(), fake.len(), id)
+                };
+                keyring_syscall_result(result).unwrap();
+            }
         };
         create(&a);
         create(&b);
-        assert!(identity_cache_keyring(&a).unwrap().is_some());
-        assert!(identity_cache_keyring(&b).unwrap().is_some());
+        let ring_a = identity_cache_keyring(&a).unwrap().unwrap();
+        let ring_b = identity_cache_keyring(&b).unwrap().unwrap();
+        let keys_a = [c"identity", c"lease"].map(|name| search_keyring(ring_a, c"user", name).unwrap().unwrap());
+        assert!(search_keyring(ring_b, c"user", c"identity").unwrap().is_some());
         assert_eq!(get_secrets_at(first.path(), &["TOKEN"], unlock("a passphrase with spaces")).unwrap(), ["first"]);
         assert!(identity_cache_keyring(&a).unwrap().is_none());
+        for key in keys_a {
+            // SAFETY: READ is invoked only for synthetic fixture key IDs, with a null
+            // buffer and zero length. This probes readability without copying payloads.
+            let result = unsafe { libc::syscall(libc::SYS_keyctl, 11 as libc::c_long, key,
+                std::ptr::null_mut::<libc::c_void>(), 0usize, 0 as libc::c_long) };
+            assert!(keyring_syscall_result(result).is_err(), "retired key still available");
+        }
         assert!(identity_cache_keyring(&b).unwrap().is_some());
         assert!(matches!(remove_cached_identity(&b).unwrap(), CacheClearResult::Cleared));
         assert!(identity_cache_keyring(&b).unwrap().is_none());

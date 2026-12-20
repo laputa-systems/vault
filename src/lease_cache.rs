@@ -256,10 +256,12 @@ fn find_entry<'a>(entries: &'a Entries, name: &str) -> Option<&'a Entry> {
 }
 
 fn expire(entries: &mut Entries) -> io::Result<()> {
-    let now = clock()?;
-    let monotonic = Instant::now();
-    entries.retain(|(_, entry)| now < entry.deadline && monotonic < entry.monotonic);
+    expire_at(entries, clock()?, Instant::now());
     Ok(())
+}
+
+fn expire_at(entries: &mut Entries, now: UtcTime, monotonic: Instant) {
+    entries.retain(|(_, entry)| now < entry.deadline && monotonic < entry.monotonic);
 }
 
 fn handle(stream: &mut UnixStream, entries: &mut Entries) -> io::Result<()> {
@@ -344,6 +346,15 @@ pub(crate) fn run(path: &Path) -> Result<(), String> {
         if unsafe { setsid() } == -1 {
             return Err(io::Error::last_os_error());
         }
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: The daemon holds synthetic or user-authorized secret
+            // values; disable core dumps and ordinary same-UID ptrace access.
+            if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong, 0 as libc::c_ulong,
+                0 as libc::c_ulong, 0 as libc::c_ulong) } == -1 {
+                return Err(io::Error::last_os_error());
+            }
+        }
         let listener = UnixListener::bind(path)?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
@@ -387,6 +398,25 @@ mod tests {
         entries.push(("live".into(), make(now.plus(Duration::from_secs(60)), Instant::now() + Duration::from_secs(60))));
         expire(&mut entries).unwrap();
         assert_eq!(entries.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["live"]);
+    }
+
+    #[test]
+    fn independent_deadlines_are_not_extended_by_clock_rollback() {
+        let now = UtcTime::from_unix_seconds(1000);
+        let mono = Instant::now();
+        let entry = |seconds| Entry {
+            value: Zeroizing::new("synthetic".to_owned()),
+            deadline: UtcTime::from_unix_seconds(1000 + seconds),
+            monotonic: mono + Duration::from_secs(seconds),
+        };
+        let mut entries = vec![("A".to_owned(), entry(2)), ("B".to_owned(), entry(5))];
+        expire_at(&mut entries, now, mono + Duration::from_secs(1));
+        assert_eq!(entries.len(), 2);
+        expire_at(&mut entries, UtcTime::from_unix_seconds(999), mono + Duration::from_secs(2));
+        assert!(find_entry(&entries, "A").is_none());
+        assert!(find_entry(&entries, "B").is_some());
+        expire_at(&mut entries, UtcTime::from_unix_seconds(1005), mono + Duration::from_secs(3));
+        assert!(entries.is_empty());
     }
 
     #[test]
