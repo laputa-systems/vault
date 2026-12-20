@@ -41,6 +41,27 @@ fn clock() -> io::Result<UtcTime> {
     UtcTime::now().ok_or_else(|| io::Error::other("clock unavailable"))
 }
 
+#[cfg(target_os = "linux")]
+fn suspend_elapsed() -> io::Result<Duration> {
+    let mut now = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: clock_gettime writes a complete timespec on success.
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, now.as_mut_ptr()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: success initialized the result.
+    let now = unsafe { now.assume_init() };
+    let secs = u64::try_from(now.tv_sec).map_err(|_| invalid())?;
+    let nanos = u32::try_from(now.tv_nsec).map_err(|_| invalid())?;
+    if nanos >= 1_000_000_000 { return Err(invalid()); }
+    Ok(Duration::new(secs, nanos))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn suspend_elapsed() -> io::Result<Duration> {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    Ok(START.get_or_init(Instant::now).elapsed())
+}
+
 fn timeouts(stream: &UnixStream) -> io::Result<()> {
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))
@@ -176,11 +197,8 @@ pub(crate) fn get(path: &Path, names: &[&str]) -> Result<Option<Vec<Zeroizing<St
                 let mut total = 0usize;
                 let mut values = Vec::with_capacity(names.len());
                 for _ in names {
-                    let value = read_text(&mut stream, MAX_SECRET_BYTES)?;
+                    let value = read_text(&mut stream, MAX_SECRET_BYTES.min(MAX_TOTAL - total))?;
                     total += value.len();
-                    if total > MAX_TOTAL {
-                        return Err(invalid());
-                    }
                     values.push(value);
                 }
                 Ok(Some(values))
@@ -243,7 +261,7 @@ pub(crate) fn status(path: &Path, names: &[&str]) -> Result<Vec<(String, UtcTime
 struct Entry {
     value: Zeroizing<String>,
     deadline: UtcTime,
-    monotonic: Instant,
+    monotonic: Duration,
 }
 type Entries = Vec<(String, Entry)>;
 
@@ -256,11 +274,11 @@ fn find_entry<'a>(entries: &'a Entries, name: &str) -> Option<&'a Entry> {
 }
 
 fn expire(entries: &mut Entries) -> io::Result<()> {
-    expire_at(entries, clock()?, Instant::now());
+    expire_at(entries, clock()?, suspend_elapsed()?);
     Ok(())
 }
 
-fn expire_at(entries: &mut Entries, now: UtcTime, monotonic: Instant) {
+fn expire_at(entries: &mut Entries, now: UtcTime, monotonic: Duration) {
     entries.retain(|(_, entry)| now < entry.deadline && monotonic < entry.monotonic);
 }
 
@@ -288,18 +306,17 @@ fn handle(stream: &mut UnixStream, entries: &mut Entries) -> io::Result<()> {
                 .map(|(_, entry)| entry.value.len()).sum();
             let mut values = Vec::with_capacity(names.len());
             for _ in &names {
-                let value = read_text(stream, MAX_SECRET_BYTES)?;
+                let value = read_text(stream, MAX_SECRET_BYTES.min(MAX_TOTAL - total))?;
                 total += value.len();
-                if total > MAX_TOTAL {
-                    return stream.write_all(&[REJECT]);
-                }
                 values.push(value);
             }
             if entries.iter().filter(|(name, _)| !names.contains(name)).count() + names.len() > MAX_NAMES {
                 return stream.write_all(&[REJECT]);
             }
             let deadline = clock()?.lease_deadline(lease);
-            let monotonic = Instant::now() + Duration::from_secs(lease.as_secs());
+            let monotonic = suspend_elapsed()?
+                .checked_add(Duration::from_secs(lease.as_secs()))
+                .ok_or_else(invalid)?;
             entries.retain(|(name, _)| !names.contains(name));
             for (name, value) in names.into_iter().zip(values) {
                 entries.push((name, Entry { value, deadline, monotonic }));
@@ -388,22 +405,23 @@ mod tests {
 
     #[test]
     fn expiry_drops_only_expired_entries() {
-        let now = clock().unwrap();
+        let now = UtcTime::from_unix_seconds(1000);
+        let mono = Duration::from_secs(500);
         let mut entries = Entries::new();
         let make = |deadline, monotonic| Entry {
             value: Zeroizing::new("test".to_owned()), deadline, monotonic,
         };
-        entries.push(("expired-wall".into(), make(now, Instant::now() + Duration::from_secs(60))));
-        entries.push(("expired-monotonic".into(), make(now.plus(Duration::from_secs(60)), Instant::now())));
-        entries.push(("live".into(), make(now.plus(Duration::from_secs(60)), Instant::now() + Duration::from_secs(60))));
-        expire(&mut entries).unwrap();
+        entries.push(("expired-wall".into(), make(now, mono + Duration::from_secs(60))));
+        entries.push(("expired-monotonic".into(), make(now.plus(Duration::from_secs(60)), mono)));
+        entries.push(("live".into(), make(now.plus(Duration::from_secs(60)), mono + Duration::from_secs(60))));
+        expire_at(&mut entries, now, mono);
         assert_eq!(entries.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["live"]);
     }
 
     #[test]
     fn independent_deadlines_are_not_extended_by_clock_rollback() {
         let now = UtcTime::from_unix_seconds(1000);
-        let mono = Instant::now();
+        let mono = Duration::from_secs(500);
         let entry = |seconds| Entry {
             value: Zeroizing::new("synthetic".to_owned()),
             deadline: UtcTime::from_unix_seconds(1000 + seconds),
@@ -412,10 +430,30 @@ mod tests {
         let mut entries = vec![("A".to_owned(), entry(2)), ("B".to_owned(), entry(5))];
         expire_at(&mut entries, now, mono + Duration::from_secs(1));
         assert_eq!(entries.len(), 2);
+        // Elapsed time can include suspend while wall time moves backward.
         expire_at(&mut entries, UtcTime::from_unix_seconds(999), mono + Duration::from_secs(2));
         assert!(find_entry(&entries, "A").is_none());
         assert!(find_entry(&entries, "B").is_some());
         expire_at(&mut entries, UtcTime::from_unix_seconds(1005), mono + Duration::from_secs(3));
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn protocol_rejects_invalid_bounds_before_reading_payload() {
+        let mut entries = Entries::new();
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        client.write_all(&[PUT]).unwrap();
+        write_u32(&mut client, MAX_NAMES + 1).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(handle(&mut server, &mut entries).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(entries.is_empty());
+
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        request(&mut client, PUT, &["A"]).unwrap();
+        client.write_all(&60u64.to_be_bytes()).unwrap();
+        write_u32(&mut client, MAX_SECRET_BYTES + 1).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(handle(&mut server, &mut entries).unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert!(entries.is_empty());
     }
 

@@ -72,9 +72,13 @@ recovery revoke all. A daemon exit discards leases.
 **Upgrade boundary:** before switching binaries, stop unattended work, run
 `vault lock` with the old binary for each store, and remove old versions from
 PATH. The new binary never uses the legacy identity cache and attempts to clear
-it; Linux requires successful legacy-keyring retirement before granting or
-using named leases. Existing copies of a previously exposed identity cannot
-be recalled. This draft does not rotate old identities or credentials.
+it. On Linux, an upgraded store must successfully retire its legacy keyring
+before using or granting named leases. A store initialized by the new binary
+can use named leases without keyctl if the kernel interface is unavailable.
+When the interface is available, Vault still checks for and retires legacy
+entries. Do not mix new and old Vault binaries against the same store.
+Previously exposed identities cannot be recalled; upgrading does not rotate
+identities or credentials.
 
 ## macOS storage and recovery
 

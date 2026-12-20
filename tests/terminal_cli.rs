@@ -73,6 +73,14 @@ mod unix_pty {
         }
     }
 
+    // This selector exists only in the integration harness. The selected
+    // binary still authenticates through its normal controlling-terminal path.
+    #[cfg(target_os = "linux")]
+    fn terminal_test_binary() -> std::ffi::OsString {
+        std::env::var_os("VAULT_TEST_RELEASE_BINARY")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_vault").into())
+    }
+
     #[cfg(target_os = "linux")]
     fn launch_with_controlling_tty(
         slave: &File,
@@ -81,7 +89,7 @@ mod unix_pty {
         stdin: Stdio,
     ) -> io::Result<Child> {
         launch_binary_with_controlling_tty(
-            std::ffi::OsStr::new(env!("CARGO_BIN_EXE_vault")),
+            terminal_test_binary().as_os_str(),
             slave,
             data_home,
             args,
@@ -127,7 +135,7 @@ mod unix_pty {
         args: &[&str],
         stdin: Stdio,
     ) -> io::Result<Child> {
-        let executable = env!("CARGO_BIN_EXE_vault");
+        let executable = terminal_test_binary();
         let mut command = Command::new(executable);
         command.env_clear().env("PATH", std::env::var_os("PATH").unwrap_or_default()).env("HOME", data_home);
         command
@@ -647,12 +655,15 @@ mod unix_pty {
         for (prompt, response) in prompts {
             wait_for_prompt(&mut master, &chunks, &mut transcript, prompt, response).unwrap();
         }
-        let result = child.finish();
+        let mut result = child.finish();
         drop(master);
         let transcript = finish_terminal_output(chunks, transcript).unwrap();
         reader.join().unwrap();
         for (_, response) in prompts {
             assert!(!transcript.windows(response.len()).any(|w| w == response.as_bytes()), "passphrase echoed");
+        }
+        if !result.status.success() {
+            result.stderr.extend_from_slice(&transcript);
         }
         result
     }

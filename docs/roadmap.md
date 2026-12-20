@@ -4,7 +4,7 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-P0 VLT-10 ([#74](https://github.com/laputa-systems/vault/issues/74)) supersedes the store-wide lease campaign. Draft implementation on `p0/named-secret-leases`; Linux CI qualification and macOS hardware qualification remain open. Linux development and verification must be fully unattended with synthetic stores and a real PTY; no owner-only Linux gate. No release until verified.
+P0 VLT-10 ([#74](https://github.com/laputa-systems/vault/issues/74)) supersedes the store-wide lease campaign. Draft implementation on `p0/named-secret-leases`; Linux CI qualification and macOS hardware qualification remain open. Linux development and verification must be fully unattended with synthetic stores and a real PTY; no owner-only Linux gate. The two Linux PR jobs must test the verified static distribution binaries as well as the test build. The macOS software-only job does not qualify hardware authentication. No release until verified.
 
 ## Sequence
 

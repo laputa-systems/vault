@@ -23,6 +23,8 @@ const STORE_NAME: &str = "vault";
 const SECRETS_NAME: &str = "secrets";
 const IDENTITY_NAME: &str = "identity.age";
 const RECIPIENT_NAME: &str = "recipient";
+const FRESH_STORE_MARKER: &str = ".named-leases-v1";
+const FRESH_STORE_MARKER_BYTES: &[u8] = b"named-leases-v1\n";
 const INIT_PREFIX: &str = ".vault-init-";
 const TEMP_PREFIX: &str = ".tmp-";
 const PRIVATE_FILE_MODE: u32 = 0o600;
@@ -144,10 +146,10 @@ fn set_secret_at(
 
     if let Some(store) = open_store(&data)? {
         let recipient = validate_store_for_write(&store)?;
-        let identity = identity_for_existing_write(&data, &store, &recipient, prompt)?;
+        let identity = identity_for_existing_write(&store, &recipient, prompt)?;
         // Retire the legacy identity on authenticated writes as well as reads.
         // A blocked kernel keyring must not prevent ordinary authenticated writes.
-        let _ = remove_cached_identity(&data);
+        let _ = retire_legacy_cache(&data, &store);
         let public_key = identity.to_public();
         let ciphertext = encrypt_secret(&public_key, value)
             .map_err(|_| format!("vault: {name}: encryption failed"))?;
@@ -195,7 +197,7 @@ fn get_secrets_at_with_warning(
         .collect::<Result<Vec<_>, _>>()?;
     // An old keyring is never read. If revocation cannot be verified, do not use
     // unattended leases; an authenticated one-shot operation can still proceed.
-    let legacy_cleared = match remove_cached_identity(&data) {
+    let legacy_cleared = match retire_legacy_cache(&data, &store) {
         Ok(_) => true,
         Err(e) => {
             report_cache_warning(&mut cache_warning, e);
@@ -242,7 +244,8 @@ pub(crate) fn unlock_named(
         .map_err(|source| io_error("lock Linux store", source))?;
     let store = open_store(&data)?
         .ok_or_else(|| "vault: Linux store is not initialized; run vault set NAME".to_owned())?;
-    remove_cached_identity(&data).map_err(|e| io_error("clear legacy Linux identity cache", e))?;
+    retire_legacy_cache(&data, &store)
+        .map_err(|e| io_error("clear legacy Linux identity cache", e))?;
     let ciphertexts = names.iter()
         .map(|name| read_private_file(&store.secrets, &secret_filename(name), MAX_SECRET_CIPHERTEXT))
         .collect::<Result<Vec<_>, _>>()?;
@@ -256,9 +259,10 @@ pub(crate) fn lock_named(names: &[&str]) -> Result<(), String> {
     let Some(data) = open_data_home(&home, false)? else { return Ok(()); };
     flock(&data, FlockOperation::LockExclusive)
         .map_err(|e| io_error("lock Linux store", e))?;
-    if open_store(&data)?.is_none() { return Ok(()); }
+    let Some(store) = open_store(&data)? else { return Ok(()); };
     lease_cache::lock(&lease_cache::socket(&home), names)?;
-    remove_cached_identity(&data).map_err(|e| io_error("clear legacy Linux identity cache", e))?;
+    retire_legacy_cache(&data, &store)
+        .map_err(|e| io_error("clear legacy Linux identity cache", e))?;
     Ok(())
 }
 
@@ -268,7 +272,9 @@ pub(crate) fn named_status(names: &[&str]) -> Result<Vec<(String, UtcTime)>, Str
     let Some(data) = open_data_home(&home, false)? else { return Ok(Vec::new()); };
     flock(&data, FlockOperation::LockShared)
         .map_err(|e| io_error("lock Linux store", e))?;
-    if open_store(&data)?.is_none() { return Ok(Vec::new()); }
+    let Some(store) = open_store(&data)? else { return Ok(Vec::new()); };
+    retire_legacy_cache(&data, &store)
+        .map_err(|e| io_error("clear legacy Linux identity cache", e))?;
     lease_cache::status(&lease_cache::socket(&home), names)
 }
 
@@ -505,7 +511,6 @@ fn verify_file_mode(file: &File, expected: u32, label: &str) -> Result<(), Strin
 }
 
 fn identity_for_existing_write(
-    _data: &File,
     store: &Store,
     recipient: &age::x25519::Recipient,
     prompt: &mut impl FnMut(PassphrasePrompt) -> Result<SecretString, String>,
@@ -550,9 +555,52 @@ fn identity_cache_description(
     .map_err(|_| io::Error::other("XDG data directory produced an invalid cache description"))
 }
 
-fn identity_cache_keyring(data_home: &File) -> Result<Option<libc::c_int>, io::Error> {
+fn retire_legacy_cache(data: &File, store: &Store) -> io::Result<CacheClearResult> {
+    retire_legacy_cache_with(data, store, probe_keyring_backend, identity_cache_keyring, clear_legacy_ring)
+}
+
+fn retire_legacy_cache_with(
+    data: &File,
+    store: &Store,
+    probe: impl FnOnce() -> io::Result<()>,
+    find: impl FnOnce(&File, libc::c_int) -> io::Result<Option<libc::c_int>>,
+    clear: impl FnOnce(libc::c_int, libc::c_int) -> io::Result<CacheClearResult>,
+) -> io::Result<CacheClearResult> {
+    match find(data, USER_SESSION_KEYRING) {
+        Ok(Some(ring)) => clear(ring, USER_SESSION_KEYRING),
+        Ok(None) => Ok(CacheClearResult::AlreadyClear),
+        Err(error) => {
+            // A target-specific denial is never absence. Use fresh provenance
+            // only when the independent, noncreating backend probe is unavailable.
+            if backend_unavailable(&error)
+                && probe().is_err_and(|error| backend_unavailable(&error))
+                && read_private_file(&store.root, FRESH_STORE_MARKER, FRESH_STORE_MARKER_BYTES.len())
+                    .is_ok_and(|bytes| bytes == FRESH_STORE_MARKER_BYTES)
+            {
+                return Ok(CacheClearResult::AlreadyClear);
+            }
+            Err(error)
+        }
+    }
+}
+
+fn backend_unavailable(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::EPERM | libc::ENOSYS))
+}
+
+fn probe_keyring_backend() -> io::Result<()> {
+    const KEYCTL_GET_KEYRING_ID: libc::c_long = 0;
+    // SAFETY: GET_KEYRING_ID only receives a scalar special ring ID; create=0.
+    let result = unsafe {
+        libc::syscall(libc::SYS_keyctl, KEYCTL_GET_KEYRING_ID, USER_SESSION_KEYRING,
+            0 as libc::c_long, 0 as libc::c_long, 0 as libc::c_long)
+    };
+    keyring_syscall_result(result).map(|_| ())
+}
+
+fn identity_cache_keyring(data_home: &File, parent: libc::c_int) -> io::Result<Option<libc::c_int>> {
     let description = identity_cache_description(data_home)?;
-    search_keyring(USER_SESSION_KEYRING, c"keyring", &description)
+    search_keyring(parent, c"keyring", &description)
 }
 
 fn search_keyring(
@@ -596,12 +644,22 @@ fn keyring_unlink(key: libc::c_int, keyring: libc::c_int) -> Result<(), io::Erro
     keyring_syscall_result(result).map(|_| ())
 }
 
+#[cfg(test)]
 fn remove_cached_identity(
     data_home: &File,
 ) -> Result<CacheClearResult, io::Error> {
-    let Some(keyring) = identity_cache_keyring(data_home)? else {
+    remove_cached_identity_from(data_home, USER_SESSION_KEYRING)
+}
+
+#[cfg(test)]
+fn remove_cached_identity_from(data_home: &File, parent: libc::c_int) -> io::Result<CacheClearResult> {
+    let Some(keyring) = identity_cache_keyring(data_home, parent)? else {
         return Ok(CacheClearResult::AlreadyClear);
     };
+    clear_legacy_ring(keyring, parent)
+}
+
+fn clear_legacy_ring(keyring: libc::c_int, parent: libc::c_int) -> io::Result<CacheClearResult> {
     // Revoke the old payloads, not just their directory link. A second reader
     // may have retired them concurrently; an already-gone entry is success.
     for description in [c"identity", c"lease"] {
@@ -609,7 +667,7 @@ fn remove_cached_identity(
             revoke_legacy_key(key)?;
         }
     }
-    match keyring_unlink(keyring, USER_SESSION_KEYRING) {
+    match keyring_unlink(keyring, parent) {
         Ok(()) => Ok(CacheClearResult::Cleared),
         Err(e) if cache_key_missing(&e) => Ok(CacheClearResult::AlreadyClear),
         Err(e) => Err(e),
@@ -715,6 +773,7 @@ fn populate_staging_directory(
     let recipient = identity.to_public();
     let recipient_text = format!("{recipient}\n");
     atomic_write(stage, RECIPIENT_NAME, recipient_text.as_bytes())?;
+    atomic_write(stage, FRESH_STORE_MARKER, FRESH_STORE_MARKER_BYTES)?;
 
     mkdirat(stage, SECRETS_NAME, mode(PRIVATE_DIRECTORY_MODE))
         .map_err(|source| io_error("create secrets directory", source))?;
@@ -1141,59 +1200,146 @@ mod tests {
 
     #[test]
     fn legacy_keyring_is_retired_without_reading_its_payload() {
+        const CHILD: &str = "VAULT_TEST_PRIVATE_KEYRING_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let mut worker = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "linux::tests::legacy_keyring_is_retired_without_reading_its_payload", "--nocapture"])
+                .env(CHILD, "1").spawn().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                if let Some(status) = worker.try_wait().unwrap() {
+                    assert!(status.success(), "isolated legacy keyring fixture failed");
+                    return;
+                }
+                if std::time::Instant::now() >= deadline {
+                    let _ = worker.kill();
+                    let _ = worker.wait();
+                    panic!("isolated legacy keyring fixture timed out");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        // SAFETY: a null JOIN_SESSION_KEYRING name creates an anonymous session.
+        let result = unsafe {
+            libc::syscall(libc::SYS_keyctl, 1 as libc::c_long,
+                std::ptr::null::<libc::c_char>(), 0 as libc::c_long,
+                0 as libc::c_long, 0 as libc::c_long)
+        };
+        let parent = libc::c_int::try_from(keyring_syscall_result(result).unwrap()).unwrap();
+        struct SyntheticRing {
+            ring: libc::c_int,
+            parent: libc::c_int,
+            children: Vec<libc::c_int>,
+        }
+        impl Drop for SyntheticRing {
+            fn drop(&mut self) {
+                for key in &self.children { let _ = revoke_legacy_key(*key); }
+                let _ = keyring_unlink(self.ring, self.parent);
+            }
+        }
+        let create_ring = |description: &std::ffi::CStr| {
+            // SAFETY: an owned fixture ring has a null payload and a live synthetic description.
+            let result = unsafe {
+                libc::syscall(libc::SYS_add_key, c"keyring".as_ptr(), description.as_ptr(),
+                    std::ptr::null::<libc::c_void>(), 0usize, parent)
+            };
+            let ring = libc::c_int::try_from(keyring_syscall_result(result).unwrap()).unwrap();
+            SyntheticRing { ring, parent, children: Vec::new() }
+        };
+        let witness = create_ring(c"vault-retirement-witness");
         let first = TestDir::new();
         let second = TestDir::new();
-        initialize(first.path());
-        initialize(second.path());
         let a = open_data_home(first.path(), false).unwrap().unwrap();
         let b = open_data_home(second.path(), false).unwrap().unwrap();
-        // Only this test creates legacy keyrings; payloads are synthetic, never real identities.
-        let create = |data: &File| {
-            let desc = identity_cache_description(data).unwrap();
+        let set_permissions = |id: libc::c_int, perms: libc::c_uint| {
+            // SAFETY: SETPERM receives a fixture-owned key ID and historical permission mask.
             let result = unsafe {
-                libc::syscall(libc::SYS_add_key, c"keyring".as_ptr(), desc.as_ptr(),
-                    std::ptr::null::<libc::c_void>(), 0usize, USER_SESSION_KEYRING)
+                libc::syscall(libc::SYS_keyctl, 5 as libc::c_long, id, perms,
+                    0 as libc::c_long, 0 as libc::c_long)
             };
-            let id = libc::c_int::try_from(keyring_syscall_result(result).unwrap()).unwrap();
+            keyring_syscall_result(result).unwrap();
+        };
+        let create = |data: &File, audit: bool| {
+            let mut fixture = create_ring(&identity_cache_description(data).unwrap());
+            set_permissions(fixture.ring, 0x2d00_0000);
             let fake = b"synthetic legacy payload";
             for description in [c"identity", c"lease"] {
-                // SAFETY: synthetic fixture, valid pointers for the duration of the call.
+                // SAFETY: synthetic fixture payload and description buffers stay live.
                 let result = unsafe {
                     libc::syscall(libc::SYS_add_key, c"user".as_ptr(), description.as_ptr(),
-                        fake.as_ptr(), fake.len(), id)
+                        fake.as_ptr(), fake.len(), fixture.ring)
                 };
-                keyring_syscall_result(result).unwrap();
+                let key = libc::c_int::try_from(keyring_syscall_result(result).unwrap()).unwrap();
+                fixture.children.push(key);
+                if audit {
+                    // SAFETY: both IDs belong to this private fixture. The second link
+                    // retains possession so absence of the primary link is not proof of revocation.
+                    let result = unsafe { libc::syscall(libc::SYS_keyctl, 8 as libc::c_long,
+                        key, witness.ring, 0 as libc::c_long, 0 as libc::c_long) };
+                    keyring_syscall_result(result).unwrap();
+                }
+                set_permissions(key, 0x2f00_0000);
             }
+            fixture
         };
-        create(&a);
-        create(&b);
-        let ring_a = identity_cache_keyring(&a).unwrap().unwrap();
-        let ring_b = identity_cache_keyring(&b).unwrap().unwrap();
-        let keys_a = [c"identity", c"lease"].map(|name| search_keyring(ring_a, c"user", name).unwrap().unwrap());
-        assert!(search_keyring(ring_b, c"user", c"identity").unwrap().is_some());
-        assert_eq!(get_secrets_at(first.path(), &["TOKEN"], unlock("a passphrase with spaces")).unwrap(), ["first"]);
-        assert!(identity_cache_keyring(&a).unwrap().is_none());
-        for key in keys_a {
-            // SAFETY: READ is invoked only for synthetic fixture key IDs, with a null
-            // buffer and zero length. This probes readability without copying payloads.
-            let result = unsafe { libc::syscall(libc::SYS_keyctl, 11 as libc::c_long, key,
-                std::ptr::null_mut::<libc::c_void>(), 0usize, 0 as libc::c_long) };
-            assert!(keyring_syscall_result(result).is_err(), "retired key still available");
+        let first_ring = create(&a,true);
+        let second_ring = create(&b,false);
+        assert_eq!(identity_cache_keyring(&a,parent).unwrap(),Some(first_ring.ring));
+        assert_eq!(identity_cache_keyring(&b,parent).unwrap(),Some(second_ring.ring));
+        for (key,name) in first_ring.children.iter().zip([c"identity",c"lease"]) {
+            assert_eq!(search_keyring(first_ring.ring,c"user",name).unwrap(),Some(*key));
         }
-        assert!(identity_cache_keyring(&b).unwrap().is_some());
-        assert!(matches!(remove_cached_identity(&b).unwrap(), CacheClearResult::Cleared));
-        assert!(identity_cache_keyring(&b).unwrap().is_none());
+        assert!(matches!(remove_cached_identity_from(&a,parent).unwrap(),CacheClearResult::Cleared));
+        assert!(identity_cache_keyring(&a,parent).unwrap().is_none());
+        for key in &first_ring.children {
+            // SAFETY: test-owned key and a null buffer; no payload is copied.
+            let result = unsafe { libc::syscall(libc::SYS_keyctl, 11 as libc::c_long,*key,
+                std::ptr::null_mut::<libc::c_void>(),0usize,0 as libc::c_long) };
+            assert_eq!(keyring_syscall_result(result).unwrap_err().raw_os_error(),Some(libc::EKEYREVOKED));
+        }
+        assert_eq!(identity_cache_keyring(&b,parent).unwrap(),Some(second_ring.ring));
+        assert!(matches!(remove_cached_identity_from(&b,parent).unwrap(),CacheClearResult::Cleared));
+        assert!(identity_cache_keyring(&b,parent).unwrap().is_none());
     }
 
     #[test]
     fn normal_reads_never_create_legacy_or_named_leases() {
         let temp = TestDir::new();
         initialize(temp.path());
-        assert_eq!(get_secrets_at(temp.path(), &["TOKEN"], unlock("a passphrase with spaces")).unwrap(), ["first"]);
         let data = open_data_home(temp.path(), false).unwrap().unwrap();
-        assert!(identity_cache_keyring(&data).unwrap().is_none());
+        let before = identity_cache_keyring(&data, USER_SESSION_KEYRING).map_err(|e| e.raw_os_error());
+        assert_eq!(get_secrets_at(temp.path(), &["TOKEN"], unlock("a passphrase with spaces")).unwrap(), ["first"]);
+        let after = identity_cache_keyring(&data, USER_SESSION_KEYRING).map_err(|e| e.raw_os_error());
+        assert_eq!(before, after);
+        assert!(matches!(after, Ok(None) | Err(Some(libc::EACCES | libc::EPERM | libc::ENOSYS))));
         assert!(lease_cache::status(&lease_cache::socket(temp.path()), &[]).unwrap().is_empty());
         assert!(get_secrets_at(temp.path(), &["TOKEN"], unlock("wrong")).is_err());
+    }
+
+    #[test]
+    fn only_fresh_initialization_can_avoid_legacy_retirement() {
+        let temp = TestDir::new();
+        initialize(temp.path());
+        let data = open_data_home(temp.path(), false).unwrap().unwrap();
+        let store = open_store(&data).unwrap().unwrap();
+        let unavailable = || Err(io::Error::from_raw_os_error(libc::ENOSYS));
+        let blocked_probe = |_: &File, _: libc::c_int| Err(io::Error::from_raw_os_error(libc::ENOSYS));
+        let denied = |_: libc::c_int, _: libc::c_int| Err(io::Error::from_raw_os_error(libc::EPERM));
+        let found = |_: &File, _: libc::c_int| Ok(Some(42));
+        assert!(matches!(retire_legacy_cache_with(&data,&store,unavailable,blocked_probe,denied),
+            Ok(CacheClearResult::AlreadyClear)));
+        assert_eq!(retire_legacy_cache_with(&data,&store,||panic!("found ring must be retired"),found,denied)
+            .err().unwrap().raw_os_error(),Some(libc::EPERM));
+        assert_eq!(retire_legacy_cache_with(&data,&store,||Ok(()),blocked_probe,denied)
+            .err().unwrap().raw_os_error(),Some(libc::ENOSYS));
+        let marker = temp.path().join(STORE_NAME).join(FRESH_STORE_MARKER);
+        fs::write(&marker,b"invalid").unwrap();
+        assert_eq!(retire_legacy_cache_with(&data,&store,unavailable,blocked_probe,denied)
+            .err().unwrap().raw_os_error(),Some(libc::ENOSYS));
+        fs::remove_file(marker).unwrap();
+        assert_eq!(retire_legacy_cache_with(&data,&store,unavailable,blocked_probe,denied)
+            .err().unwrap().raw_os_error(),Some(libc::ENOSYS));
+        assert_eq!(get_secrets_at(temp.path(), &["TOKEN"], unlock("a passphrase with spaces")).unwrap(), ["first"]);
     }
 
     #[test]
