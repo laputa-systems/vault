@@ -2420,26 +2420,13 @@ mod tests {
         let socket = test_dir.path().join("cache.sock");
         let identity = age::x25519::Identity::generate();
         let recipient = identity.to_public();
-        let recipient_text = recipient.to_string();
-        let connect = socket.clone();
-        std::thread::spawn(move || {
-            serve_cache(
-                &connect,
-                recipient_text,
-                identity,
-                std::time::Duration::from_millis(100),
-            )
-            .unwrap();
-        });
-        wait_for_daemon(&socket);
+        // Allow the first request to be scheduled on a shared runner before expiry.
+        // The exact idle cutoff is covered separately with explicit timestamps.
+        let daemon = serve_test_cache(&socket, &identity, std::time::Duration::from_secs(2));
         assert!(fetch_cached_identity(&socket, &recipient).unwrap().is_some());
 
-        for _ in 0..200 {
-            if !socket.exists() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
+        wait_until_socket_is_removed(&socket, std::time::Duration::from_secs(10));
+        daemon.finish();
         assert!(!socket.exists());
         assert!(fetch_cached_identity(&socket, &recipient).unwrap().is_none());
     }
