@@ -710,13 +710,21 @@ mod unix_pty {
         ]));
         success(authenticated(&home, &["isset", "B"], Some(b"value-b"), &auth));
         denied(run(&["get", "A"]));
-        assert_eq!(success(authenticated(&home, &["get", "A"], None, &auth)), "value-a\n");
-        denied(run(&["get", "A"]));
-        assert_eq!(run(&["status"]).status.code(), Some(1));
+        let mut one_shot = Vec::new();
+        for _ in 0..3 {
+            let start = Instant::now();
+            let out = authenticated(&home, &["get", "A"], None, &auth);
+            one_shot.push(start.elapsed());
+            assert_eq!(success(out), "value-a\n");
+            denied(run(&["get", "A"]));
+            assert_eq!(run(&["status"]).status.code(), Some(1));
+        }
 
         denied(authenticated(&home, &["unlock", "A", "--for", "1h"], None, &[("Master passphrase: ", "incorrect test passphrase")]));
         denied(run(&["get", "A"]));
+        let start = Instant::now();
         let a = success(authenticated(&home, &["unlock", "A", "--for", "1h"], None, &auth));
+        let first_unlock = start.elapsed();
         assert!(a.starts_with("A: unlocked lease "));
         assert_eq!(success(run(&["status", "A"])), a);
         assert_eq!(success(run(&["get", "A"])), "value-a\n");
@@ -731,7 +739,21 @@ mod unix_pty {
         let b = success(authenticated(&home, &["unlock", "B", "--for", "2h"], None, &auth));
         assert!(b.starts_with("B: unlocked lease "));
         assert_eq!(success(run(&["status", "A"])), a);
-        assert_eq!(success(run(&["A", "B", "--", "sh", "-c", "printf '%s:%s' \"$A\" \"$B\""])), "value-a:value-b");
+        denied(run(&["A", "MISSING", "--", "sh", "-c", "printf SHOULD_NOT_RUN"]));
+        let mut warm_get = Vec::new();
+        let mut warm_exec = Vec::new();
+        for _ in 0..24 {
+            let start = Instant::now();
+            let out = run(&["get", "A"]);
+            warm_get.push(start.elapsed());
+            assert_eq!(success(out), "value-a\n");
+            let start = Instant::now();
+            let out = run(&["A", "B", "--", "sh", "-c", "printf '%s:%s' \"$A\" \"$B\""]);
+            warm_exec.push(start.elapsed());
+            assert_eq!(success(out), "value-a:value-b");
+        }
+        assert_eq!(success(run(&["status", "A"])), a);
+        assert_eq!(success(run(&["status", "B"])), b);
         let renewed = success(authenticated(&home, &["unlock", "A", "--for", "30m"], None, &auth));
         assert_ne!(renewed, a);
         assert_eq!(success(run(&["status", "B"])), b);
@@ -788,12 +810,31 @@ mod unix_pty {
             thread::sleep(Duration::from_millis(10));
         }
         denied(run(&["get", "A"]));
+        let start = Instant::now();
         success(authenticated(&home, &["unlock", "A", "--for", "1h"], None, &auth));
+        let restart_unlock = start.elapsed();
         assert_eq!(success(run(&["get", "A"])), "recreated\n");
 
         success(run(&["purge"]));
         assert_eq!(run(&["status"]).status.code(), Some(1));
         denied(run(&["get", "A"]));
+
+        // Report child process and prompt-handling time, not daemon-only or cold-disk latency.
+        if std::env::var_os("VAULT_TEST_RELEASE_BINARY").is_some() {
+            fn timing(label: &str, samples: &mut [Duration]) {
+                samples.sort_unstable();
+                let percentile = |p: usize| samples[(p * samples.len()).div_ceil(100) - 1].as_micros();
+                eprintln!(
+                    "vault dist PTY timing: {label} n={} p50_us={} p95_us={}",
+                    samples.len(), percentile(50), percentile(95),
+                );
+            }
+            timing("authenticated_one_shot", &mut one_shot);
+            timing("warm_leased_get", &mut warm_get);
+            timing("warm_two_name_exec", &mut warm_exec);
+            timing("authenticated_unlock_with_first_daemon", &mut [first_unlock]);
+            timing("authenticated_unlock_with_daemon_restart", &mut [restart_unlock]);
+        }
     }
 
     #[cfg(target_os = "linux")]
