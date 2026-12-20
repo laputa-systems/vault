@@ -1,4 +1,5 @@
 use age::secrecy::{ExposeSecret, SecretString};
+use crate::lease_cache;
 use crate::cache::{CacheExpiry, CacheState, LeaseDuration, UtcTime};
 use crate::secure_enclave::{
     Interaction, SecureEnclaveError, unwrap_identity, validate_sidecar, wrap_identity,
@@ -118,14 +119,8 @@ fn set_secret_at(
         let recipient = read_recipient(&store.root)?;
         validate_recovery_identity(&store.root)?;
         let sidecar = read_secure_enclave_sidecar(&store.root)?;
-        let identity = match try_cached_identity(
-            cache_socket_path(data_home).as_deref(),
-            &recipient,
-            &mut |_| Ok(()),
-        ) {
-            Some(identity) => identity,
-            None => unwrap_store_identity(&sidecar, &recipient)?,
-        };
+        retire_legacy(data_home)?;
+        let identity = unwrap_store_identity(&sidecar, &recipient)?;
         validate_identity_recipient(&identity, &recipient)?;
         let public_key = identity.to_public();
         let ciphertext = encrypt_secret(&public_key, value)
@@ -133,6 +128,7 @@ fn set_secret_at(
         if ciphertext.len() > MAX_SECRET_CIPHERTEXT {
             return Err(format!("vault: {name}: encrypted secret exceeds the storage limit"));
         }
+        lease_cache::lock(&lease_cache::socket(data_home), &[name])?;
         atomic_write(&store.secrets, &secret_filename(name)?, &ciphertext)
     } else {
         let passphrase = prompt(RecoveryPrompt::Create)?;
@@ -173,30 +169,27 @@ pub(crate) fn get_secrets(
         .map_err(|source| io_error("lock macOS store", source))?;
     let store = open_store(&data)?
         .ok_or_else(|| "vault: Secure Enclave store is not initialized".to_owned())?;
-    let socket = cache_socket_path(&data_home);
-
-    Ok(release_values(read_age_values(&store, names, socket.as_deref(), &mut cache_warning)?))
+    retire_legacy(&data_home)?;
+    for name in names {
+        let filename = secret_filename(name)?;
+        read_private_file(&store.secrets, &filename, MAX_SECRET_CIPHERTEXT)?;
+    }
+    if let Some(values) = lease_cache::get(&lease_cache::socket(&data_home), names)? {
+        return Ok(release_values(values));
+    }
+    require_interactive()?;
+    Ok(release_values(read_age_values(&store, names, None, &mut cache_warning)?))
 }
 
 fn read_age_values(
     store: &Store,
     names: &[&str],
-    socket: Option<&Path>,
-    cache_warning: &mut impl FnMut(&str) -> std::io::Result<()>,
+    _socket: Option<&Path>,
+    _cache_warning: &mut impl FnMut(&str) -> std::io::Result<()>,
 ) -> Result<Vec<Zeroizing<String>>, String> {
     let recipient = read_recipient(&store.root)?;
     let sidecar = read_secure_enclave_sidecar(&store.root)?;
-    let identity = match try_cached_identity(socket, &recipient, cache_warning) {
-        Some(identity) => identity,
-        None => {
-            let identity = unwrap_store_identity(&sidecar, &recipient)?;
-            validate_identity_recipient(&identity, &recipient)?;
-            if let Some(socket) = socket {
-                cache_unlocked_identity(socket, &recipient, &identity, cache_warning);
-            }
-            identity
-        }
-    };
+    let identity = unwrap_store_identity(&sidecar, &recipient)?;
     validate_identity_recipient(&identity, &recipient)?;
 
     let mut values = Vec::with_capacity(names.len());
@@ -227,6 +220,7 @@ pub(crate) fn delete_secret(name: &str) -> Result<(), String> {
     flock(&lock, FlockOperation::LockExclusive)
         .map_err(|source| io_error("lock macOS store", source))?;
     let store = open_store(&data)?.ok_or_else(|| format!("vault: {name}: not found"))?;
+    lease_cache::lock(&lease_cache::socket(&data_home), &[name])?;
     unlinkat(&store.secrets, secret_filename(name)?.as_str(), AtFlags::empty())
         .map_err(|source| {
             if source == Errno::NOENT {
@@ -257,6 +251,7 @@ pub(crate) fn purge_secrets() -> Result<usize, String> {
         flock(&lock, FlockOperation::LockExclusive)
             .map_err(|source| io_error("lock macOS store", source))?;
         if let Some(store) = open_store(&data)? {
+            lease_cache::lock(&lease_cache::socket(&data_home), &[])?;
             let names = managed_names(&store.secrets, true)?;
             for name in names {
                 match unlinkat(&store.secrets, secret_filename(&name)?.as_str(), AtFlags::empty()) {
@@ -302,7 +297,65 @@ fn recover_at(
     let sidecar = wrap_identity(&identity_bytes, &identity_binding(&recipient))
         .map_err(format_secure_enclave_error)?;
     validate_sidecar(&sidecar).map_err(format_secure_enclave_error)?;
+    retire_legacy(data_home)?;
+    lease_cache::lock(&lease_cache::socket(data_home), &[])?;
     atomic_write(&store.root, SECURE_ENCLAVE_NAME, &sidecar)
+}
+
+fn retire_legacy(home: &Path) -> Result<(), String> {
+    if let Some(socket) = cache_socket_path(home) {
+        clear_identity_cache_at(&socket)?;
+    }
+    Ok(())
+}
+
+fn require_interactive() -> Result<(), String> {
+    let tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty")
+        .map_err(|_| "vault: a controlling terminal is required to authenticate a locked secret".to_owned())?;
+    if !rustix::termios::isatty(&tty) {
+        return Err("vault: a controlling terminal is required to authenticate a locked secret".to_owned());
+    }
+    Ok(())
+}
+
+pub(crate) fn unlock_named(names: &[&str], lease: LeaseDuration) -> Result<UtcTime, String> {
+    if names.is_empty() { return Err("vault: explicit names required".to_owned()); }
+    for name in names { validate_store_name(name)?; }
+    let home = data_home()?;
+    let data = open_data_home(&home, false)?
+        .ok_or_else(|| "vault: Secure Enclave store is not initialized".to_owned())?;
+    let lock = open_lock_file(&data)?;
+    flock(&lock, FlockOperation::LockExclusive)
+        .map_err(|e| io_error("lock macOS store", e))?;
+    let store = open_store(&data)?
+        .ok_or_else(|| "vault: Secure Enclave store is not initialized".to_owned())?;
+    retire_legacy(&home)?;
+    require_interactive()?;
+    let values = read_age_values(&store, names, None, &mut |_| Ok(()))?;
+    lease_cache::put(&lease_cache::socket(&home), names, &values, lease)
+}
+
+pub(crate) fn lock_named(names: &[&str]) -> Result<(), String> {
+    for name in names { validate_store_name(name)?; }
+    let home = data_home()?;
+    let Some(data) = open_data_home(&home, false)? else { return Ok(()); };
+    let lock = open_lock_file(&data)?;
+    flock(&lock, FlockOperation::LockExclusive)
+        .map_err(|e| io_error("lock macOS store", e))?;
+    if open_store(&data)?.is_none() { return Ok(()); }
+    lease_cache::lock(&lease_cache::socket(&home), names)?;
+    retire_legacy(&home)
+}
+
+pub(crate) fn named_status(names: &[&str]) -> Result<Vec<(String, UtcTime)>, String> {
+    for name in names { validate_store_name(name)?; }
+    let home = data_home()?;
+    let Some(data) = open_data_home(&home, false)? else { return Ok(Vec::new()); };
+    let lock = open_lock_file(&data)?;
+    flock(&lock, FlockOperation::LockShared)
+        .map_err(|e| io_error("lock macOS store", e))?;
+    if open_store(&data)?.is_none() { return Ok(Vec::new()); }
+    lease_cache::status(&lease_cache::socket(&home), names)
 }
 
 pub(crate) fn clear_identity_cache() -> Result<CacheClearResult, String> {

@@ -1,7 +1,15 @@
 Prefix: VLT
-Next: 10
+Next: 11
 
 # Backlog: vault
+
+### VLT-10 · P0 · Named-secret leases only; eliminate store-wide identity caching
+
+- **Area:** security · CLI · Linux/macOS cache · upgrade
+- **Problem:** A normal read or an explicit lease currently retains a store-wide age identity, authorizing unrelated secrets. This violates the required least-privilege boundary.
+- **Recommendation:** Implement only explicit named leases, with independent fixed deadlines, no persistent master identity/passphrase, no implicit unlock, fail-closed noninteractive misses, targeted revocation, mutation invalidation, and legacy cache retirement. Keep existing encrypted store/recovery formats. See [#74](https://github.com/laputa-systems/vault/issues/74).
+- **Acceptance:** Exact-head native macOS arm64 and Linux amd64/arm64 musl verification; negative tests for unrelated keys and mixed exec; expiry, concurrent set/rm/lock, missing/invalid keys, stale daemon, migration, crash and recovery. Remove obsolete identity-cache implementation/tests and fleet callsites; no merge/release before qualification.
+- **Effort:** L
 
 ### VLT-9 · P3 · The macOS idle-cache expiry test fails on m1-max
 
@@ -57,11 +65,11 @@ Next: 10
 - **Fix with:** bench-pyramid
 - **Effort:** S
 
-### VLT-8 · P3 · Linux keyring cache assertions lack host qualification
+### VLT-8 · P3 · qualify Linux legacy keyring retirement
 
-- **Area:** Linux cache testing
-- **Where:** src/linux.rs identity_cache_permissions_expiry_refresh_and_revocation_are_enforced, identity_cache_lease_outlives_reads_replaces_its_deadline_and_ends_without_an_idle_copy and cache_clear_is_store_scoped_and_recipient_replacement_does_not_hide_stale_cache; AGENTS.md verification
-- **Problem:** The CI container denies keyctl and masks `/proc/keys`, so permission, expiry, refresh, lease, revocation and cache-scope assertions skip there; a regression could remain undetected.
-- **Recommendation:** Run `CI=true cargo test identity_cache_ -- --test-threads=1` and `CI=true cargo test cache_clear_is_store_scoped -- --nocapture` in the builder image started with `--security-opt seccomp=unconfined --security-opt systempaths=unconfined`, which exposes the VM kernel keyring and `/proc/keys`; also run them once on a Linux host login session, whose session keyring differs from a container's.
+- **Area:** Linux migration testing
+- **Where:** `src/linux.rs::legacy_keyring_is_retired_without_reading_its_payload`; VLT-10 Linux qualification in the [roadmap](docs/roadmap.md)
+- **Problem:** Store-wide cache tests have been replaced by named-lease tests. The upgrade path still requires real kernel evidence that old synthetic entries are revoked, not merely unlinked.
+- **Recommendation:** Verify the isolated private keyring fixture on both native musl CI architectures. Verify the restricted-backend policy separately; an unavailable backend does not prove legacy entries are absent.
 - **Fix with:** none
 - **Effort:** S

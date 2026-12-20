@@ -17,9 +17,8 @@ lint-ci:
 	  cargo clippy --all-targets --all-features -- --deny warnings
 
 test-ci:
-	docker run --rm --init --platform "$(PLATFORM)" $(KACHE_DOCKER_ARGS) -e CI -v "$(CURDIR):/vault" -w /vault "$(IMAGE)" sh -ec '\
-		echo "CI skips identity_cache_permissions_expiry_refresh_and_revocation_are_enforced: owner-run boundary (container keyctl unavailable)" >&2; \
-		cargo test -- --test-threads=1 --skip identity_cache_permissions_expiry_refresh_and_revocation_are_enforced; \
+	docker run --rm --init --security-opt seccomp=unconfined --platform "$(PLATFORM)" $(KACHE_DOCKER_ARGS) -e CI -v "$(CURDIR):/vault" -w /vault "$(IMAGE)" sh -ec '\
+		cargo test -- --test-threads=1; \
 		output=$$(cargo test --test terminal_cli pinned_rage_interoperates_with_vault_age_files -- --nocapture 2>&1) || { echo "$$output"; exit 1; }; \
 		echo "$$output"; \
 		case "$$output" in *"rage interoperability assertions executed"*) ;; *) echo "rage interoperability assertions did not execute" >&2; exit 1 ;; esac'

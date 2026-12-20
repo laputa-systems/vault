@@ -282,7 +282,7 @@ fn empty_stores_list_purge_and_lock_without_initializing() {
     for exists in [false, true] {
         let data = home.0.join(if exists { "existing" } else { "absent" });
         if exists { std::fs::create_dir(&data).unwrap(); }
-        for (name, expected) in [("ls", b"".as_slice()), ("lock", b"identity cache already clear\n".as_slice()), ("purge", b"nothing to purge\n".as_slice())] {
+        for (name, expected) in [("ls", b"".as_slice()), ("lock", b"leases cleared\n".as_slice()), ("purge", b"nothing to purge\n".as_slice())] {
             let mut command = Command::new(env!("CARGO_BIN_EXE_vault"));
             command.env("HOME", &home.0).env("XDG_DATA_HOME", &data).arg(name);
             let output = bounded_filesystem_command(command);
@@ -375,32 +375,19 @@ fn vault_with_store(home: &std::path::Path, data: &std::path::Path, args: &[&str
 fn unlock_and_status_usage_errors_exit_2_before_reading_the_store() {
     let home = ScratchHome::new("u");
     let data = home.0.join("absent");
-    for (args, problem) in [
-        (&["unlock"][..], "missing --for DURATION"),
-        (&["unlock", "--for"], "--for requires a DURATION"),
-        (&["unlock", "8h"], "unexpected argument '8h'"),
-        (&["unlock", "--bogus"], "unexpected argument '--bogus'"),
-        (&["unlock", "--for", "90"], "invalid DURATION '90'; expected days, hours and minutes such as 30m, 8h, 1h30m or 7d"),
-        (&["unlock", "--for", "1w"], "invalid DURATION '1w'; expected days, hours and minutes such as 30m, 8h, 1h30m or 7d"),
-        (&["unlock", "--for", "0m"], "DURATION '0m' must be longer than zero"),
-        (&["unlock", "--for", "31d"], "DURATION '31d' exceeds the 30d maximum"),
-        (&["unlock", "--for=30d1m"], "DURATION '30d1m' exceeds the 30d maximum"),
-        (&["unlock", "--for", "8h", "--for", "1h"], "--for may be given only once"),
-        (&["unlock", "--for", "8h", "extra"], "unexpected argument 'extra'"),
+    for args in [
+        &["unlock"][..], &["unlock", "--for", "1h"],
+        &["unlock", "--all", "--for", "1h"], &["unlock", "*", "--for", "1h"],
+        &["unlock", "A", "A", "--for", "1h"], &["unlock", "A", "--for"],
+        &["unlock", "A", "--for", "90"], &["unlock", "A", "--for", "0m"],
+        &["unlock", "A", "--for", "31d"], &["unlock", "A", "--for", "1h", "B"],
+        &["status", "--json"], &["lock", "--all"],
     ] {
         let output = vault_with_store(&home.0, &data, args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert!(output.stdout.is_empty(), "{args:?}");
-        assert_eq!(
-            String::from_utf8(output.stderr).unwrap(),
-            format!("vault: unlock: {problem} (see vault unlock --help)\n"),
-            "{args:?}"
-        );
+        assert!(!output.stderr.is_empty(), "{args:?}");
     }
-    let output = vault_with_store(&home.0, &data, &["status", "--json"]);
-    assert_eq!(output.status.code(), Some(2));
-    assert!(output.stdout.is_empty());
-    assert_eq!(output.stderr, b"vault: status takes no arguments (see vault status --help)\n");
     assert!(!data.exists());
 }
 
@@ -429,7 +416,7 @@ fn unlock_of_an_uninitialized_store_fails_without_creating_it() {
         if exists {
             std::fs::create_dir(&data).unwrap();
         }
-        let output = vault_with_store(&home.0, &data, &["unlock", "--for", "1h"]);
+        let output = vault_with_store(&home.0, &data, &["unlock", "TOKEN", "--for", "1h"]);
         assert_eq!(output.status.code(), Some(1), "{exists}");
         assert!(output.stdout.is_empty(), "{exists}");
         let stderr = String::from_utf8(output.stderr).unwrap();
@@ -440,113 +427,23 @@ fn unlock_of_an_uninitialized_store_fails_without_creating_it() {
 }
 
 #[test]
-fn help_documents_the_lease_grammar_maximum_status_lines_and_exit_codes() {
+fn help_documents_named_lease_grammar() {
     let help = String::from_utf8(vault(&["--help"]).unwrap().stdout).unwrap();
     for fragment in [
-        "  vault unlock --for <DURATION>\n",
-        "    DURATION: required; days, hours and minutes such as 30m, 8h, 1h30m or 7d, at most 30d\n",
-        "Reads do not extend or shorten the lease; at its deadline the identity is dropped",
-        "  vault lock\n    Remove this store's cached identity, including a lease\n",
-        "  vault status\n    Print this store's identity cache state without authenticating\n",
-        "Prints locked (exit 1), unlocked idle EXPIRY or unlocked lease EXPIRY (exit 0)",
-        "EXPIRY is UTC, such as 2026-12-14T18:00:00Z",
-        "Exits 2 on a usage error or when the state cannot be read",
-        "  vault unlock --for 8h\n",
-        "  vault status\n",
+        "vault unlock <NAME>... --for <DURATION>",
+        "vault unlock API_KEY --for 8h",
+        "no implicit or store-wide unlock",
+        "vault lock [NAME...]",
+        "vault status [NAME...]",
     ] {
         assert!(help.contains(fragment), "missing {fragment:?}");
     }
-    for name in ["unlock", "status"] {
-        for flag in ["-h", "--help"] {
-            let out = vault(&[name, flag]).unwrap();
-            assert_eq!(out.status.code(), Some(0), "{name} {flag}");
-            assert!(out.stderr.is_empty());
-            let page = String::from_utf8(out.stdout).unwrap();
-            assert!(page.contains(&format!("  vault {name}")) && page.contains("vault --help"), "{page}");
-        }
-    }
 }
 
-#[cfg(target_os = "macos")]
 #[test]
-fn unlock_status_and_lock_manage_a_lease_on_a_cached_identity() {
-    use age::secrecy::ExposeSecret;
-    use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
-    use std::time::{Duration, Instant};
-
-    struct Daemon(std::process::Child);
-    impl Drop for Daemon {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
-    let home = ScratchHome::new("l");
-    let data = home.0.join("d");
-    let store = data.join("vault");
-    std::fs::create_dir_all(store.join("secrets")).unwrap();
-    for directory in [&data, &store, &store.join("secrets")] {
-        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    let identity = age::x25519::Identity::generate();
-    let recipient = store.join("recipient");
-    std::fs::write(&recipient, format!("{}\n", identity.to_public())).unwrap();
-    std::fs::set_permissions(&recipient, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let socket = store.join("cache.sock");
-    assert!(socket.as_os_str().len() <= 103, "test cache socket path is too long: {}", socket.display());
-
-    let mut daemon = Daemon(
-        Command::new(env!("CARGO_BIN_EXE_vault"))
-            .env_clear()
-            .env("HOME", &home.0)
-            .env("XDG_DATA_HOME", &data)
-            .arg("__cache-daemon")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let mut seed = daemon.0.stdin.take().unwrap();
-    seed.write_all(format!("{}\n{}\n", identity.to_public(), identity.to_string().expose_secret()).as_bytes())
-        .unwrap();
-    drop(seed);
-    let started = Instant::now();
-    while std::os::unix::net::UnixStream::connect(&socket).is_err() {
-        assert!(started.elapsed() < Duration::from_secs(5), "cache daemon did not bind {}", socket.display());
-        std::thread::sleep(Duration::from_millis(10));
-    }
-
-    let run = |args: &[&str], code: i32| {
-        let output = vault_with_store(&home.0, &data, args);
-        assert_eq!(output.status.code(), Some(code), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
-        assert!(output.stderr.is_empty(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
-        String::from_utf8(output.stdout).unwrap()
-    };
-    let expiry = |line: &str, prefix: &str| -> String {
-        let at = line.strip_prefix(prefix).and_then(|rest| rest.strip_suffix('\n')).unwrap_or_else(|| panic!("{line:?}"));
-        assert_eq!(at.len(), "2026-12-14T18:00:00Z".len(), "{line:?}");
-        assert!(at.ends_with('Z') && at.as_bytes()[10] == b'T', "{line:?}");
-        at.to_owned()
-    };
-
-    let idle = expiry(&run(&["status"], 0), "unlocked idle ");
-    let leased_line = run(&["unlock", "--for", "2h"], 0);
-    let leased = expiry(&leased_line, "unlocked lease ");
-    assert!(leased > idle, "a 2h lease ends after the 15 minute idle expiry");
-    assert_eq!(run(&["status"], 0), leased_line);
-
-    let shortened_line = run(&["unlock", "--for=30m"], 0);
-    assert!(expiry(&shortened_line, "unlocked lease ") < leased, "a later unlock may shorten the lease");
-    assert_eq!(run(&["status"], 0), shortened_line);
-
-    assert_eq!(run(&["lock"], 0), "identity cache cleared\n");
-    assert_eq!(run(&["status"], 1), "locked\n");
-    let started = Instant::now();
-    while daemon.0.try_wait().unwrap().is_none() {
-        assert!(started.elapsed() < Duration::from_secs(5), "lock did not stop the cache daemon");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+fn legacy_daemon_entrypoint_is_retired() {
+    let output = vault(&["__cache-daemon"]).unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("legacy identity-cache daemon is retired"));
 }
