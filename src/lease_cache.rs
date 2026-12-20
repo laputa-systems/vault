@@ -1,7 +1,6 @@
 //! Volatile named-secret leases. No age identity or passphrase crosses this boundary.
 use crate::cache::{LeaseDuration, UtcTime};
 use crate::store::MAX_SECRET_BYTES;
-use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -197,7 +196,7 @@ pub(crate) fn put(
 ) -> Result<UtcTime, String> {
     let result = (|| -> io::Result<_> {
         if names.is_empty() || names.len() != values.len() ||
-            names.iter().collect::<BTreeSet<_>>().len() != names.len() ||
+            has_duplicates(names) ||
             values.iter().any(|v| v.len() > MAX_SECRET_BYTES) ||
             values.iter().map(|v| v.len()).sum::<usize>() > MAX_TOTAL {
             return Err(invalid());
@@ -246,12 +245,20 @@ struct Entry {
     deadline: UtcTime,
     monotonic: Instant,
 }
-type Entries = BTreeMap<String, Entry>;
+type Entries = Vec<(String, Entry)>;
+
+fn has_duplicates<T: PartialEq>(names: &[T]) -> bool {
+    names.iter().enumerate().any(|(i, name)| names[..i].contains(name))
+}
+
+fn find_entry<'a>(entries: &'a Entries, name: &str) -> Option<&'a Entry> {
+    entries.iter().find(|(key, _)| key == name).map(|(_, entry)| entry)
+}
 
 fn expire(entries: &mut Entries) -> io::Result<()> {
     let now = clock()?;
     let monotonic = Instant::now();
-    entries.retain(|_, entry| now < entry.deadline && monotonic < entry.monotonic);
+    entries.retain(|(_, entry)| now < entry.deadline && monotonic < entry.monotonic);
     Ok(())
 }
 
@@ -262,21 +269,20 @@ fn handle(stream: &mut UnixStream, entries: &mut Entries) -> io::Result<()> {
     expire(entries)?;
     match op {
         GET if !names.is_empty() => {
-            if names.iter().any(|name| !entries.contains_key(name)) {
+            if names.iter().any(|name| find_entry(entries, name).is_none()) {
                 return stream.write_all(&[MISS]);
             }
             stream.write_all(&[OK])?;
             for name in names {
-                write_blob(stream, entries[&name].value.as_bytes())?;
+                write_blob(stream, find_entry(entries, &name).ok_or_else(invalid)?.value.as_bytes())?;
             }
         }
         PUT if !names.is_empty() => {
-            let unique = names.iter().collect::<BTreeSet<_>>();
-            if unique.len() != names.len() {
+            if has_duplicates(&names) {
                 return stream.write_all(&[REJECT]);
             }
             let lease = LeaseDuration::from_secs(read_u64(stream)?).map_err(|_| invalid())?;
-            let mut total: usize = entries.iter().filter(|(name, _)| !unique.contains(name))
+            let mut total: usize = entries.iter().filter(|(name, _)| !names.contains(name))
                 .map(|(_, entry)| entry.value.len()).sum();
             let mut values = Vec::with_capacity(names.len());
             for _ in &names {
@@ -287,14 +293,16 @@ fn handle(stream: &mut UnixStream, entries: &mut Entries) -> io::Result<()> {
                 }
                 values.push(value);
             }
-            if entries.keys().filter(|name| !unique.contains(name)).count() + names.len() > MAX_NAMES {
+            if entries.iter().filter(|(name, _)| !names.contains(name)).count() + names.len() > MAX_NAMES {
                 return stream.write_all(&[REJECT]);
             }
             let deadline = clock()?.lease_deadline(lease);
             let monotonic = Instant::now() + Duration::from_secs(lease.as_secs());
+            entries.retain(|(name, _)| !names.contains(name));
             for (name, value) in names.into_iter().zip(values) {
-                entries.insert(name, Entry { value, deadline, monotonic });
+                entries.push((name, Entry { value, deadline, monotonic }));
             }
+            entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             stream.write_all(&[OK])?;
             stream.write_all(&deadline.unix_seconds().to_be_bytes())?;
         }
@@ -302,9 +310,7 @@ fn handle(stream: &mut UnixStream, entries: &mut Entries) -> io::Result<()> {
             if names.is_empty() {
                 entries.clear();
             } else {
-                for name in names {
-                    entries.remove(&name);
-                }
+                entries.retain(|(name, _)| !names.contains(name));
             }
             stream.write_all(&[OK])?;
         }
@@ -342,18 +348,20 @@ pub(crate) fn run(path: &Path) -> Result<(), String> {
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
         let mut entries = Entries::new();
-        let started = Instant::now();
-        let mut ever_leased = false;
+        let mut idle_since = Instant::now();
         loop {
             expire(&mut entries)?;
-            if entries.is_empty() && (ever_leased || started.elapsed() >= START_GRACE) {
+            if !entries.is_empty() {
+                idle_since = Instant::now();
+            }
+            if entries.is_empty() && idle_since.elapsed() >= START_GRACE {
                 // Leave the inert socket for the next exclusive-lock startup to remove.
                 return Ok(());
             }
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     let _ = handle(&mut stream, &mut entries);
-                    ever_leased |= !entries.is_empty();
+                    idle_since = Instant::now();
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(25)),
                 Err(e) => return Err(e),
@@ -374,11 +382,11 @@ mod tests {
         let make = |deadline, monotonic| Entry {
             value: Zeroizing::new("test".to_owned()), deadline, monotonic,
         };
-        entries.insert("expired-wall".into(), make(now, Instant::now() + Duration::from_secs(60)));
-        entries.insert("expired-monotonic".into(), make(now.plus(Duration::from_secs(60)), Instant::now()));
-        entries.insert("live".into(), make(now.plus(Duration::from_secs(60)), Instant::now() + Duration::from_secs(60)));
+        entries.push(("expired-wall".into(), make(now, Instant::now() + Duration::from_secs(60))));
+        entries.push(("expired-monotonic".into(), make(now.plus(Duration::from_secs(60)), Instant::now())));
+        entries.push(("live".into(), make(now.plus(Duration::from_secs(60)), Instant::now() + Duration::from_secs(60))));
         expire(&mut entries).unwrap();
-        assert_eq!(entries.keys().collect::<Vec<_>>(), vec![&"live".to_owned()]);
+        assert_eq!(entries.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["live"]);
     }
 
     #[test]
@@ -406,11 +414,11 @@ mod tests {
         handle(&mut server, &mut entries).unwrap();
         expect_ok(&mut client).unwrap();
         assert_eq!(&*read_text(&mut client, MAX_SECRET_BYTES).unwrap(), "only A");
-        assert_eq!(entries["A"].deadline.unix_seconds(), deadline);
+        assert_eq!(find_entry(&entries, "A").unwrap().deadline.unix_seconds(), deadline);
         request(&mut client, LOCK, &["B"]).unwrap();
         handle(&mut server, &mut entries).unwrap();
         expect_ok(&mut client).unwrap();
-        assert!(entries.contains_key("A"));
+        assert!(find_entry(&entries, "A").is_some());
         request(&mut client, LOCK, &["A"]).unwrap();
         handle(&mut server, &mut entries).unwrap();
         expect_ok(&mut client).unwrap();

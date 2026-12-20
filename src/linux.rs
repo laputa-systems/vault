@@ -1,8 +1,8 @@
 use age::secrecy::{ExposeSecret, SecretString};
 use crate::lease_cache;
-use crate::cache::{CacheExpiry, CacheState, LeaseDuration, UtcTime};
+use crate::cache::{LeaseDuration, UtcTime};
 use crate::store::{
-    MAX_IDENTITY_CIPHERTEXT, MAX_IDENTITY_PLAINTEXT, MAX_RECIPIENT_BYTES,
+    MAX_IDENTITY_CIPHERTEXT, MAX_RECIPIENT_BYTES,
     MAX_SECRET_CIPHERTEXT, MAX_SECRET_BYTES,
     decrypt_identity, decrypt_secret, encrypt_identity, encrypt_secret, parse_recipient,
     validate_identity_recipient, validate_name,
@@ -16,9 +16,7 @@ use std::ffi::{CString, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 use zeroize::Zeroizing;
 
 const STORE_NAME: &str = "vault";
@@ -29,26 +27,9 @@ const INIT_PREFIX: &str = ".vault-init-";
 const TEMP_PREFIX: &str = ".tmp-";
 const PRIVATE_FILE_MODE: u32 = 0o600;
 const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
-const IDENTITY_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
-const IDLE_CACHE_KEY: &std::ffi::CStr = c"identity";
-const LEASE_CACHE_KEY: &std::ffi::CStr = c"lease";
 const USER_SESSION_KEYRING: libc::c_int = -5;
-const KEYCTL_SETPERM: libc::c_long = 5;
 const KEYCTL_UNLINK: libc::c_long = 9;
 const KEYCTL_SEARCH: libc::c_long = 10;
-const KEYCTL_READ: libc::c_long = 11;
-const KEYCTL_SET_TIMEOUT: libc::c_long = 15;
-#[cfg(test)]
-const KEYCTL_DESCRIBE: libc::c_long = 6;
-const KEY_POS_READ: libc::c_uint = 0x0200_0000;
-const KEY_POS_VIEW: libc::c_uint = 0x0100_0000;
-const KEY_POS_WRITE: libc::c_uint = 0x0400_0000;
-const KEY_POS_SEARCH: libc::c_uint = 0x0800_0000;
-const KEY_POS_SETATTR: libc::c_uint = 0x2000_0000;
-const CACHE_KEY_POSSESSOR_PERMISSIONS: libc::c_uint =
-    KEY_POS_VIEW | KEY_POS_READ | KEY_POS_WRITE | KEY_POS_SEARCH | KEY_POS_SETATTR;
-const CACHE_KEYRING_POSSESSOR_PERMISSIONS: libc::c_uint =
-    KEY_POS_VIEW | KEY_POS_WRITE | KEY_POS_SEARCH | KEY_POS_SETATTR;
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -125,30 +106,6 @@ pub(crate) fn list_secrets() -> Result<Vec<String>, String> {
 pub(crate) fn purge_secrets() -> Result<usize, String> {
     let data_home = data_home()?;
     purge_secrets_at(&data_home)
-}
-
-pub(crate) fn unlock_for(
-    lease: LeaseDuration,
-    prompt: impl FnOnce(PassphrasePrompt) -> Result<SecretString, String>,
-) -> Result<UtcTime, String> {
-    let data_home = data_home()?;
-    unlock_at(&data_home, lease, prompt)
-}
-
-pub(crate) fn identity_cache_state() -> Result<CacheState, String> {
-    let data_home = data_home()?;
-    identity_cache_state_at(&data_home)
-}
-
-pub(crate) fn clear_identity_cache() -> Result<CacheClearResult, String> {
-    let data_home = data_home()?;
-    let data = open_data_home(&data_home, false)?
-        .ok_or_else(|| "vault: Linux store is not initialized".to_owned())?;
-    let store = open_store(&data)?
-        .ok_or_else(|| "vault: Linux store is not initialized".to_owned())?;
-    drop(store);
-    remove_cached_identity(&data)
-        .map_err(|source| io_error("clear Linux identity cache", source))
 }
 
 fn data_home() -> Result<PathBuf, String> {
@@ -309,43 +266,6 @@ pub(crate) fn named_status(names: &[&str]) -> Result<Vec<(String, UtcTime)>, Str
         .map_err(|e| io_error("lock Linux store", e))?;
     if open_store(&data)?.is_none() { return Ok(Vec::new()); }
     lease_cache::status(&lease_cache::socket(&home), names)
-}
-
-fn unlock_at(
-    data_home: &Path,
-    lease: LeaseDuration,
-    prompt: impl FnOnce(PassphrasePrompt) -> Result<SecretString, String>,
-) -> Result<UtcTime, String> {
-    let data = open_data_home(data_home, false)?
-        .ok_or_else(|| "vault: Linux store is not initialized; run vault set NAME".to_owned())?;
-    let store = open_store(&data)?
-        .ok_or_else(|| "vault: Linux store is not initialized; run vault set NAME".to_owned())?;
-    let recipient = read_recipient(&store.root)?;
-    let cached = read_cached_identity(&data, &recipient)
-        .map_err(|source| io_error("read Linux identity cache", source))?;
-    let identity = match cached {
-        Some(cached) => cached.identity,
-        None => {
-            let encrypted_identity = read_private_file(&store.root, IDENTITY_NAME, MAX_IDENTITY_CIPHERTEXT)
-                .map_err(|error| format!("vault: cannot read encrypted identity: {error}"))?;
-            decrypt_identity(&encrypted_identity, prompt(PassphrasePrompt::Unlock)?)?
-        }
-    };
-    validate_identity_recipient(&identity, &recipient)?;
-    lease_identity(&data, &identity, lease)
-}
-
-fn identity_cache_state_at(data_home: &Path) -> Result<CacheState, String> {
-    let Some(data) = open_data_home(data_home, false)? else {
-        return Ok(CacheState::Locked);
-    };
-    let Some(store) = open_store(&data)? else {
-        return Ok(CacheState::Locked);
-    };
-    let recipient = read_recipient(&store.root)?;
-    let cached = read_cached_identity(&data, &recipient)
-        .map_err(|source| io_error("read Linux identity cache", source))?;
-    Ok(cached.map_or(CacheState::Locked, |cached| CacheState::Unlocked(cached.expiry)))
 }
 
 fn delete_secret_at(data_home: &Path, name: &str) -> Result<(), String> {
@@ -613,201 +533,6 @@ fn report_cache_warning(
     let _ = cache_warning(&format!("Linux identity cache unavailable: {warning}"));
 }
 
-struct CachedIdentity {
-    identity: age::x25519::Identity,
-    expiry: CacheExpiry,
-}
-
-fn read_cached_identity(
-    data_home: &File,
-    recipient: &age::x25519::Recipient,
-) -> Result<Option<CachedIdentity>, io::Error> {
-    read_cached_identity_at(data_home, recipient, cache_clock()?)
-}
-
-fn read_cached_identity_at(
-    data_home: &File,
-    recipient: &age::x25519::Recipient,
-    now: UtcTime,
-) -> Result<Option<CachedIdentity>, io::Error> {
-    let Some(keyring) = identity_cache_keyring(data_home, false)? else {
-        return Ok(None);
-    };
-    let idle = read_cache_entry(keyring, IDLE_CACHE_KEY, recipient, now)?;
-    if let Some((identity, deadline)) = read_cache_entry(keyring, LEASE_CACHE_KEY, recipient, now)? {
-        return Ok(Some(CachedIdentity { identity, expiry: CacheExpiry::Lease { deadline } }));
-    }
-    Ok(idle.map(|(identity, expires_at)| CachedIdentity {
-        identity,
-        expiry: CacheExpiry::Idle { expires_at },
-    }))
-}
-
-fn cache_clock() -> Result<UtcTime, io::Error> {
-    UtcTime::now().ok_or_else(|| io::Error::other("system clock is set before 1970"))
-}
-
-fn read_cache_entry(
-    keyring: libc::c_int,
-    description: &std::ffi::CStr,
-    recipient: &age::x25519::Recipient,
-    now: UtcTime,
-) -> Result<Option<(age::x25519::Identity, UtcTime)>, io::Error> {
-    let Some(key) = search_keyring(keyring, c"user", description)? else {
-        return Ok(None);
-    };
-
-    let mut payload = Zeroizing::new(vec![0u8; MAX_IDENTITY_PLAINTEXT]);
-    // SAFETY: The key ID is returned by KEYCTL_SEARCH and the buffer is writable for its declared length.
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_keyctl,
-            KEYCTL_READ,
-            key,
-            payload.as_mut_ptr(),
-            payload.len(),
-            0 as libc::c_long,
-        )
-    };
-    let length = match keyring_syscall_result(result) {
-        Ok(length) => usize::try_from(length)
-            .map_err(|_| io::Error::other("kernel returned an invalid identity cache length"))?,
-        Err(source) if cache_key_missing(&source) => return Ok(None),
-        Err(source) => return Err(source),
-    };
-    if length > payload.len() {
-        return Ok(None);
-    }
-    payload.truncate(length);
-    Ok(parse_cache_payload(&payload, recipient).filter(|(_, expires_at)| now < *expires_at))
-}
-
-fn parse_cache_payload(
-    payload: &[u8],
-    recipient: &age::x25519::Recipient,
-) -> Option<(age::x25519::Identity, UtcTime)> {
-    let text = std::str::from_utf8(payload).ok()?;
-    let (expires_at, identity_text) = text.split_once(' ')?;
-    if expires_at.is_empty() || !expires_at.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    let expires_at = UtcTime::from_unix_seconds(expires_at.parse().ok()?);
-    let identity = age::x25519::Identity::from_str(identity_text).ok()?;
-    if identity.to_public().to_string() != recipient.to_string() {
-        return None;
-    }
-    if identity.to_string().expose_secret() != identity_text {
-        return None;
-    }
-    Some((identity, expires_at))
-}
-
-fn cache_idle_identity(
-    data_home: &File,
-    identity: &age::x25519::Identity,
-) -> Result<(), String> {
-    let now = cache_clock().map_err(|source| io_error("read the clock for the identity cache", source))?;
-    let keyring = open_cache_keyring(data_home)?;
-    write_cache_entry(keyring, IDLE_CACHE_KEY, identity, now.plus(IDENTITY_CACHE_TTL), now)?;
-    retire_idle_entry_superseded_by_lease(keyring, &identity.to_public(), now)
-        .map_err(|source| io_error("remove the idle identity cache superseded by a lease", source))
-}
-
-fn lease_identity(
-    data_home: &File,
-    identity: &age::x25519::Identity,
-    lease: LeaseDuration,
-) -> Result<UtcTime, String> {
-    let now = cache_clock().map_err(|source| io_error("read the clock for the identity cache", source))?;
-    let deadline = now.lease_deadline(lease);
-    let keyring = open_cache_keyring(data_home)?;
-    write_cache_entry(keyring, LEASE_CACHE_KEY, identity, deadline, now)?;
-    unlink_cache_entry(keyring, IDLE_CACHE_KEY)
-        .map_err(|source| io_error("remove the idle identity cache replaced by a lease", source))?;
-    Ok(deadline)
-}
-
-fn retire_idle_entry_superseded_by_lease(
-    keyring: libc::c_int,
-    recipient: &age::x25519::Recipient,
-    now: UtcTime,
-) -> Result<(), io::Error> {
-    if read_cache_entry(keyring, LEASE_CACHE_KEY, recipient, now)?.is_none() {
-        return Ok(());
-    }
-    unlink_cache_entry(keyring, IDLE_CACHE_KEY)
-}
-
-fn unlink_cache_entry(keyring: libc::c_int, description: &std::ffi::CStr) -> Result<(), io::Error> {
-    let Some(key) = search_keyring(keyring, c"user", description)? else {
-        return Ok(());
-    };
-    match keyring_unlink(key, keyring) {
-        Err(source) if cache_key_missing(&source) => Ok(()),
-        result => result,
-    }
-}
-
-fn open_cache_keyring(data_home: &File) -> Result<libc::c_int, String> {
-    let keyring = identity_cache_keyring(data_home, true)
-        .map_err(|source| io_error("open identity cache keyring", source))?
-        .expect("cache keyring was created");
-    if let Err(source) = set_cache_permissions(keyring, CACHE_KEYRING_POSSESSOR_PERMISSIONS) {
-        return Err(cleanup_identity_cache_keyring(
-            keyring,
-            io_error("restrict identity cache keyring permissions", source),
-        ));
-    }
-    Ok(keyring)
-}
-
-fn write_cache_entry(
-    keyring: libc::c_int,
-    description: &std::ffi::CStr,
-    identity: &age::x25519::Identity,
-    expires_at: UtcTime,
-    now: UtcTime,
-) -> Result<(), String> {
-    let timeout = expires_at
-        .unix_seconds()
-        .checked_sub(now.unix_seconds())
-        .filter(|seconds| *seconds > 0)
-        .map(Duration::from_secs)
-        .ok_or_else(|| "vault: identity cache expiry is not in the future".to_owned())?;
-    let secret = identity.to_string();
-    let payload = Zeroizing::new(format!("{} {}", expires_at.unix_seconds(), secret.expose_secret()));
-    // SAFETY: The description is NUL-terminated and the payload slice remains live until the syscall copies it.
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_add_key,
-            c"user".as_ptr(),
-            description.as_ptr(),
-            payload.as_ptr(),
-            payload.len(),
-            keyring,
-        )
-    };
-    let key = keyring_syscall_result(result)
-        .map_err(|source| io_error("cache unlocked identity in kernel", source))?;
-    let key = libc::c_int::try_from(key)
-        .map_err(|_| "vault: kernel returned an invalid identity cache key".to_owned())?;
-    if let Err(source) = set_cache_permissions(key, CACHE_KEY_POSSESSOR_PERMISSIONS) {
-        return Err(cleanup_identity_cache_key(
-            key,
-            keyring,
-            io_error("restrict identity cache permissions", source),
-        ));
-    }
-    if let Err(source) = set_key_timeout(key, timeout) {
-        return Err(cleanup_identity_cache_key(
-            key,
-            keyring,
-            io_error("set identity cache expiry", source),
-        ));
-    }
-    Ok(())
-}
-
 fn identity_cache_description(
     data_home: &File,
 ) -> Result<std::ffi::CString, io::Error> {
@@ -821,33 +546,9 @@ fn identity_cache_description(
     .map_err(|_| io::Error::other("XDG data directory produced an invalid cache description"))
 }
 
-fn identity_cache_keyring(
-    data_home: &File,
-    create: bool,
-) -> Result<Option<libc::c_int>, io::Error> {
+fn identity_cache_keyring(data_home: &File) -> Result<Option<libc::c_int>, io::Error> {
     let description = identity_cache_description(data_home)?;
-    if let Some(keyring) = search_keyring(USER_SESSION_KEYRING, c"keyring", &description)? {
-        return Ok(Some(keyring));
-    }
-    if !create {
-        return Ok(None);
-    }
-
-    // SAFETY: The description is NUL-terminated; a keyring key requires a null payload of length zero.
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_add_key,
-            c"keyring".as_ptr(),
-            description.as_ptr(),
-            std::ptr::null::<libc::c_void>(),
-            0usize,
-            USER_SESSION_KEYRING,
-        )
-    };
-    let keyring = keyring_syscall_result(result)?;
-    libc::c_int::try_from(keyring)
-        .map(Some)
-        .map_err(|_| io::Error::other("kernel returned an invalid identity cache keyring"))
+    search_keyring(USER_SESSION_KEYRING, c"keyring", &description)
 }
 
 fn search_keyring(
@@ -876,105 +577,6 @@ fn search_keyring(
         .map_err(|_| io::Error::other("kernel returned an invalid identity cache key"))
 }
 
-fn set_cache_permissions(key: libc::c_int, permissions: libc::c_uint) -> Result<(), io::Error> {
-    // SAFETY: SETPERM receives scalar key and permission values; its unused arguments are zero.
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_keyctl,
-            KEYCTL_SETPERM,
-            key,
-            permissions,
-            0 as libc::c_long,
-            0 as libc::c_long,
-        )
-    };
-    keyring_syscall_result(result).map(|_| ())
-}
-
-fn set_key_timeout(key: libc::c_int, duration: Duration) -> Result<(), io::Error> {
-    let timeout = libc::c_uint::try_from(duration.as_secs())
-        .map_err(|_| io::Error::other("identity cache timeout exceeds the kernel limit"))?;
-    // SAFETY: SET_TIMEOUT receives a scalar key and bounded timeout; its unused arguments are zero.
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_keyctl,
-            KEYCTL_SET_TIMEOUT,
-            key,
-            timeout,
-            0 as libc::c_long,
-            0 as libc::c_long,
-        )
-    };
-    keyring_syscall_result(result).map(|_| ())
-}
-
-#[cfg(test)]
-fn identity_cache_timeout(key: libc::c_int) -> Result<Duration, io::Error> {
-    let serial = format!("{key:08x}");
-    let keys = std::fs::read_to_string("/proc/keys")?;
-    let timeout = keys
-        .lines()
-        .find_map(|line| {
-            let fields: Vec<_> = line.split_whitespace().collect();
-            (fields.first().copied() == Some(serial.as_str()))
-                .then(|| fields.get(3).copied())
-                .flatten()
-        })
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "cache key is not visible in /proc/keys"))?;
-    parse_key_timeout(timeout)
-}
-
-#[cfg(test)]
-fn parse_key_timeout(timeout: &str) -> Result<Duration, io::Error> {
-    let mut total = 0u64;
-    let mut value = 0u64;
-    for byte in timeout.bytes() {
-        if byte.is_ascii_digit() {
-            value = value
-                .checked_mul(10)
-                .and_then(|number| number.checked_add(u64::from(byte - b'0')))
-                .ok_or_else(|| io::Error::other("key timeout exceeds the supported range"))?;
-            continue;
-        }
-        let multiplier = match byte {
-            b's' => 1,
-            b'm' => 60,
-            b'h' => 60 * 60,
-            b'd' => 24 * 60 * 60,
-            b'w' => 7 * 24 * 60 * 60,
-            _ => return Err(io::Error::other("kernel returned an unknown key timeout unit")),
-        };
-        total = total
-            .checked_add(value.checked_mul(multiplier).ok_or_else(|| {
-                io::Error::other("key timeout exceeds the supported range")
-            })?)
-            .ok_or_else(|| io::Error::other("key timeout exceeds the supported range"))?;
-        value = 0;
-    }
-    if value != 0 || total == 0 {
-        return Err(io::Error::other("kernel returned an invalid key timeout"));
-    }
-    Ok(Duration::from_secs(total))
-}
-
-fn cleanup_identity_cache_keyring(keyring: libc::c_int, primary: String) -> String {
-    match keyring_unlink(keyring, USER_SESSION_KEYRING) {
-        Ok(()) => primary,
-        Err(cleanup) => format!("{primary}; identity cache cleanup failed: {cleanup}"),
-    }
-}
-
-fn cleanup_identity_cache_key(
-    key: libc::c_int,
-    keyring: libc::c_int,
-    primary: String,
-) -> String {
-    match keyring_unlink(key, keyring) {
-        Ok(()) => primary,
-        Err(cleanup) => format!("{primary}; identity cache cleanup failed: {cleanup}"),
-    }
-}
-
 fn keyring_unlink(key: libc::c_int, keyring: libc::c_int) -> Result<(), io::Error> {
     // SAFETY: UNLINK receives scalar key IDs; its unused arguments are zero.
     let result = unsafe {
@@ -993,7 +595,7 @@ fn keyring_unlink(key: libc::c_int, keyring: libc::c_int) -> Result<(), io::Erro
 fn remove_cached_identity(
     data_home: &File,
 ) -> Result<CacheClearResult, io::Error> {
-    let Some(keyring) = identity_cache_keyring(data_home, false)? else {
+    let Some(keyring) = identity_cache_keyring(data_home)? else {
         return Ok(CacheClearResult::AlreadyClear);
     };
     keyring_unlink(keyring, USER_SESSION_KEYRING)?;
@@ -1324,7 +926,6 @@ fn io_error(operation: &str, source: impl std::fmt::Display) -> String {
 
 #[cfg(test)]
 mod tests {
-    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/prerequisite.rs"));
     use super::*;
     use age::Decryptor;
     use std::fs;
@@ -1372,32 +973,6 @@ mod tests {
         })
         .unwrap();
         assert_eq!(prompted, ["Create master passphrase: ", "Confirm master passphrase: "]);
-    }
-
-    fn key_permissions(key: libc::c_int) -> Result<libc::c_uint, io::Error> {
-        let mut description = vec![0u8; 1024];
-        // SAFETY: The key ID is a kernel-issued ID and the output buffer is writable for its declared length.
-        let result = unsafe {
-            libc::syscall(
-                libc::SYS_keyctl,
-                KEYCTL_DESCRIBE,
-                key,
-                description.as_mut_ptr(),
-                description.len(),
-                0 as libc::c_long,
-            )
-        };
-        let length = usize::try_from(keyring_syscall_result(result)?)
-            .map_err(|_| io::Error::other("kernel returned an invalid key description length"))?;
-        description.truncate(length);
-        let description = std::str::from_utf8(&description)
-            .map_err(|_| io::Error::other("kernel returned a non-UTF-8 key description"))?;
-        let permissions = description
-            .split(';')
-            .nth(3)
-            .ok_or_else(|| io::Error::other("kernel returned an incomplete key description"))?;
-        u32::from_str_radix(permissions, 16)
-            .map_err(|_| io::Error::other("kernel returned invalid key permissions"))
     }
 
     fn unlock(value: &'static str) -> impl FnOnce(PassphrasePrompt) -> Result<SecretString, String> {
@@ -1538,242 +1113,48 @@ mod tests {
     }
 
     #[test]
-    fn identity_cache_permissions_expiry_refresh_and_revocation_are_enforced() {
-        let temp = TestDir::new();
-        initialize(temp.path());
-        let data = open_data_home(temp.path(), false).unwrap().unwrap();
-        let store = open_store(&data).unwrap().unwrap();
-        let recipient = read_recipient(&store.root).unwrap();
-
-        assert_eq!(
-            get_secrets_at_with_warning(
-                temp.path(),
-                &["TOKEN"],
-                unlock("a passphrase with spaces"),
-                |_| Ok(()),
-            )
-            .unwrap(),
-            ["first"]
-        );
-
-        let keyring = match identity_cache_keyring(&data, false) {
-            Ok(Some(keyring)) => keyring,
-            Ok(None) => {
-                missing_prerequisite("Linux session keyring identity cache is unavailable");
-                return;
-            }
-            Err(error) => {
-                missing_prerequisite(&format!("Linux session keyring is unavailable: {error}"));
-                return;
-            }
+    fn legacy_keyring_is_retired_without_reading_its_payload() {
+        let first = TestDir::new();
+        let second = TestDir::new();
+        initialize(first.path());
+        initialize(second.path());
+        let a = open_data_home(first.path(), false).unwrap().unwrap();
+        let b = open_data_home(second.path(), false).unwrap().unwrap();
+        // Only this test creates legacy keyrings; payloads are synthetic, never real identities.
+        let create = |data: &File| {
+            let desc = identity_cache_description(data).unwrap();
+            let result = unsafe {
+                libc::syscall(libc::SYS_add_key, c"keyring".as_ptr(), desc.as_ptr(),
+                    std::ptr::null::<libc::c_void>(), 0usize, USER_SESSION_KEYRING)
+            };
+            let id = libc::c_int::try_from(keyring_syscall_result(result).unwrap()).unwrap();
+            let fake = b"synthetic legacy payload";
+            let result = unsafe {
+                libc::syscall(libc::SYS_add_key, c"user".as_ptr(), c"identity".as_ptr(),
+                    fake.as_ptr(), fake.len(), id)
+            };
+            keyring_syscall_result(result).unwrap();
         };
-        let key = match search_keyring(keyring, c"user", c"identity") {
-            Ok(Some(key)) => key,
-            Ok(None) => {
-                missing_prerequisite("Linux session keyring cached identity is unavailable");
-                return;
-            }
-            Err(error) => {
-                missing_prerequisite(&format!("Linux session keyring is unavailable: {error}"));
-                return;
-            }
-        };
-        assert_eq!(key_permissions(keyring).unwrap(), CACHE_KEYRING_POSSESSOR_PERMISSIONS);
-        assert_eq!(key_permissions(key).unwrap(), CACHE_KEY_POSSESSOR_PERMISSIONS);
-        let timeout = match identity_cache_timeout(key) {
-            Ok(timeout) => timeout,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-                ) =>
-            {
-                missing_prerequisite(&format!("Linux session keyring timeout query is unavailable: {error}"));
-                return;
-            }
-            Err(error) => panic!("cannot inspect identity cache timeout: {error}"),
-        };
-        assert!(!timeout.is_zero() && timeout <= IDENTITY_CACHE_TTL);
-        assert!(read_cached_identity(&data, &recipient).unwrap().is_some());
-        set_secret_at(temp.path(), "CACHED", b"cached", &mut |_| {
-            panic!("a warm cache whose recipient matches does not prompt")
-        })
-        .unwrap();
-
-        let encrypted_identity =
-            read_private_file(&store.root, IDENTITY_NAME, MAX_IDENTITY_CIPHERTEXT).unwrap();
-        atomic_write(&store.root, IDENTITY_NAME, b"replacement identity ciphertext").unwrap();
-        assert_eq!(
-            get_secrets_at(temp.path(), &["TOKEN"], |_| {
-                panic!("replacing identity.age does not revoke the cached identity")
-            })
-            .unwrap(),
-            ["first"]
-        );
-        atomic_write(&store.root, IDENTITY_NAME, &encrypted_identity).unwrap();
-
-        set_key_timeout(key, Duration::from_secs(1)).unwrap();
-        let mut prompted = false;
-        assert_eq!(
-            get_secrets_at(temp.path(), &["TOKEN"], |_| {
-                prompted = true;
-                panic!("a cached identity must not prompt")
-            })
-            .unwrap(),
-            ["first"]
-        );
-        assert!(!prompted);
-        assert!(identity_cache_timeout(key).unwrap() > Duration::from_secs(800));
-
-        set_key_timeout(key, Duration::from_secs(1)).unwrap();
-        thread::sleep(Duration::from_secs(2));
-        assert!(read_cached_identity(&data, &recipient).unwrap().is_none());
-        let mut prompted = false;
-        assert_eq!(
-            get_secrets_at(temp.path(), &["TOKEN"], |_| {
-                prompted = true;
-                Ok(passphrase("a passphrase with spaces"))
-            })
-            .unwrap(),
-            ["first"]
-        );
-        assert!(prompted);
-
-        assert!(matches!(
-            remove_cached_identity(&data).unwrap(),
-            CacheClearResult::Cleared
-        ));
-        assert!(read_cached_identity(&data, &recipient).unwrap().is_none());
-        assert!(matches!(
-            remove_cached_identity(&data).unwrap(),
-            CacheClearResult::AlreadyClear
-        ));
+        create(&a);
+        create(&b);
+        assert!(identity_cache_keyring(&a).unwrap().is_some());
+        assert!(identity_cache_keyring(&b).unwrap().is_some());
+        assert_eq!(get_secrets_at(first.path(), &["TOKEN"], unlock("a passphrase with spaces")).unwrap(), ["first"]);
+        assert!(identity_cache_keyring(&a).unwrap().is_none());
+        assert!(identity_cache_keyring(&b).unwrap().is_some());
+        assert!(matches!(remove_cached_identity(&b).unwrap(), CacheClearResult::Cleared));
+        assert!(identity_cache_keyring(&b).unwrap().is_none());
     }
 
     #[test]
-    fn identity_cache_payload_requires_an_expiry_and_the_canonical_recipient_identity() {
-        let identity = age::x25519::Identity::generate();
-        let recipient = identity.to_public();
-        let secret = identity.to_string();
-        let text = secret.expose_secret();
-        let payload = format!("1797271200 {text}");
-        let (parsed, expires_at) = parse_cache_payload(payload.as_bytes(), &recipient).unwrap();
-        assert_eq!(parsed.to_public().to_string(), recipient.to_string());
-        assert_eq!(expires_at, UtcTime::from_unix_seconds(1_797_271_200));
-        let other = age::x25519::Identity::generate().to_public();
-        assert!(parse_cache_payload(payload.as_bytes(), &other).is_none());
-        for invalid in [
-            text.to_owned(),
-            format!(" {text}"),
-            format!("soon {text}"),
-            format!("-1 {text}"),
-            format!("1797271200  {text}"),
-            format!("1797271200 {}", text.to_lowercase()),
-            format!("1797271200 {text} "),
-            format!("1797271200\n{text}"),
-        ] {
-            assert!(parse_cache_payload(invalid.as_bytes(), &recipient).is_none(), "{invalid:?}");
-        }
-    }
-
-    #[test]
-    fn identity_cache_lease_outlives_reads_replaces_its_deadline_and_ends_without_an_idle_copy() {
-        let lease = |text: &str| LeaseDuration::parse(text).unwrap();
+    fn normal_reads_never_create_legacy_or_named_leases() {
         let temp = TestDir::new();
         initialize(temp.path());
         assert_eq!(get_secrets_at(temp.path(), &["TOKEN"], unlock("a passphrase with spaces")).unwrap(), ["first"]);
         let data = open_data_home(temp.path(), false).unwrap().unwrap();
-        let store = open_store(&data).unwrap().unwrap();
-        let recipient = read_recipient(&store.root).unwrap();
-        let keyring = match identity_cache_keyring(&data, false) {
-            Ok(Some(keyring)) => keyring,
-            unavailable => {
-                assert!(
-                    unlock_at(temp.path(), lease("1h"), unlock("a passphrase with spaces")).is_err(),
-                    "an unlock without a usable keyring must fail"
-                );
-                assert!(!matches!(identity_cache_state_at(temp.path()), Ok(CacheState::Unlocked(_))));
-                std::io::Write::write_all(
-                    &mut std::io::stderr().lock(),
-                    format!("skipped Linux session keyring lease assertions: {unavailable:?}\n").as_bytes(),
-                )
-                .unwrap();
-                return;
-            }
-        };
-
-        let now = UtcTime::now().unwrap();
-        match identity_cache_state_at(temp.path()).unwrap() {
-            CacheState::Unlocked(CacheExpiry::Idle { expires_at }) => {
-                assert!(expires_at > now && expires_at <= now.plus(IDENTITY_CACHE_TTL + Duration::from_secs(1)), "{expires_at}");
-            }
-            other => panic!("expected an idle cache after a read, got {other}"),
-        }
-
-        let deadline = unlock_at(temp.path(), lease("1h"), |_| panic!("a cached identity must not prompt")).unwrap();
-        assert!((now.unix_seconds() + 3_600..=now.unix_seconds() + 3_602).contains(&deadline.unix_seconds()), "{deadline}");
-        assert_eq!(search_keyring(keyring, c"user", IDLE_CACHE_KEY).unwrap(), None, "a lease replaces the idle cache");
-        let lease_key = search_keyring(keyring, c"user", LEASE_CACHE_KEY).unwrap().expect("the lease is cached");
-        assert_eq!(key_permissions(lease_key).unwrap(), CACHE_KEY_POSSESSOR_PERMISSIONS);
-        match identity_cache_timeout(lease_key) {
-            Ok(timeout) => assert!(timeout > IDENTITY_CACHE_TTL && timeout <= Duration::from_secs(3_600), "{timeout:?}"),
-            Err(error) => std::io::Write::write_all(
-                &mut std::io::stderr().lock(),
-                format!("skipped Linux lease key timeout assertion: {error}\n").as_bytes(),
-            )
-            .unwrap(),
-        }
-        let leased = CacheState::Unlocked(CacheExpiry::Lease { deadline });
-        assert_eq!(identity_cache_state_at(temp.path()).unwrap(), leased);
-
-        assert_eq!(get_secrets_at(temp.path(), &["TOKEN"], |_| panic!("a leased identity must not prompt")).unwrap(), ["first"]);
-        set_secret_at(temp.path(), "LEASED", b"leased", &mut |_| panic!("a leased identity must not prompt a write")).unwrap();
-        assert_eq!(identity_cache_state_at(temp.path()).unwrap(), leased, "reads must not move the deadline");
-        assert_eq!(search_keyring(keyring, c"user", IDLE_CACHE_KEY).unwrap(), None, "a read during a lease adds no idle copy");
-
-        assert!(read_cached_identity_at(&data, &recipient, deadline).unwrap().is_none(), "the lease ends at its deadline");
-        let before_deadline = UtcTime::from_unix_seconds(deadline.unix_seconds() - 1);
-        assert!(matches!(
-            read_cached_identity_at(&data, &recipient, before_deadline).unwrap(),
-            Some(CachedIdentity { expiry: CacheExpiry::Lease { .. }, .. })
-        ));
-
-        let longer = unlock_at(temp.path(), lease("2h"), |_| panic!("a cached identity must not prompt")).unwrap();
-        assert!(longer > deadline);
-        assert_eq!(identity_cache_state_at(temp.path()).unwrap(), CacheState::Unlocked(CacheExpiry::Lease { deadline: longer }));
-        let shorter = unlock_at(temp.path(), lease("30m"), |_| panic!("a cached identity must not prompt")).unwrap();
-        assert!(shorter < deadline);
-        assert_eq!(identity_cache_state_at(temp.path()).unwrap(), CacheState::Unlocked(CacheExpiry::Lease { deadline: shorter }));
-
-        let brief = unlock_at(temp.path(), LeaseDuration::from_secs(2).unwrap(), |_| panic!("a cached identity must not prompt")).unwrap();
-        while UtcTime::now().unwrap() <= brief.plus(Duration::from_secs(1)) {
-            thread::sleep(Duration::from_millis(100));
-        }
-        assert_eq!(identity_cache_state_at(temp.path()).unwrap(), CacheState::Locked, "an expired lease is not downgraded to the idle cache");
-        let mut prompted = false;
-        assert_eq!(
-            get_secrets_at(temp.path(), &["TOKEN"], |_| {
-                prompted = true;
-                Ok(passphrase("a passphrase with spaces"))
-            })
-            .unwrap(),
-            ["first"]
-        );
-        assert!(prompted);
-
-        unlock_at(temp.path(), lease("1h"), |_| panic!("a cached identity must not prompt")).unwrap();
-        assert!(matches!(remove_cached_identity(&data).unwrap(), CacheClearResult::Cleared));
-        assert_eq!(identity_cache_state_at(temp.path()).unwrap(), CacheState::Locked);
-        let mut prompted = false;
-        assert_eq!(
-            get_secrets_at(temp.path(), &["TOKEN"], |_| {
-                prompted = true;
-                Ok(passphrase("a passphrase with spaces"))
-            })
-            .unwrap(),
-            ["first"]
-        );
-        assert!(prompted, "lock must revoke a lease");
+        assert!(identity_cache_keyring(&data).unwrap().is_none());
+        assert!(lease_cache::status(&lease_cache::socket(temp.path()), &[]).unwrap().is_empty());
+        assert!(get_secrets_at(temp.path(), &["TOKEN"], unlock("wrong")).is_err());
     }
 
     #[test]
@@ -1787,78 +1168,6 @@ mod tests {
             "keyring unavailable",
         );
         assert!(warning_called);
-    }
-
-    #[test]
-    fn cache_clear_is_store_scoped_and_recipient_replacement_does_not_hide_stale_cache() {
-        let first = TestDir::new();
-        let second = TestDir::new();
-        initialize(first.path());
-        initialize(second.path());
-        assert_eq!(
-            get_secrets_at(first.path(), &["TOKEN"], unlock("a passphrase with spaces")).unwrap(),
-            ["first"]
-        );
-        assert_eq!(
-            get_secrets_at(second.path(), &["TOKEN"], unlock("a passphrase with spaces")).unwrap(),
-            ["first"]
-        );
-
-        let first_store = open_store(&open_data_home(first.path(), false).unwrap().unwrap())
-            .unwrap()
-            .unwrap();
-        let original_recipient = read_recipient(&first_store.root).unwrap();
-        let replacement_identity = age::x25519::Identity::generate();
-        let replacement_recipient = replacement_identity.to_public();
-        let recipient_text = format!("{replacement_recipient}\n");
-        atomic_write(&first_store.root, RECIPIENT_NAME, recipient_text.as_bytes()).unwrap();
-
-        let first_data = open_data_home(first.path(), false).unwrap().unwrap();
-        let second_data = open_data_home(second.path(), false).unwrap().unwrap();
-        let cache_available = matches!(identity_cache_keyring(&first_data, false), Ok(Some(_)))
-            && matches!(identity_cache_keyring(&second_data, false), Ok(Some(_)));
-        if cache_available {
-            assert!(read_cached_identity(&first_data, &original_recipient).unwrap().is_some());
-            assert!(read_cached_identity(&first_data, &replacement_recipient).unwrap().is_none());
-        }
-        let token_before = fs::read(first.path().join(STORE_NAME).join(SECRETS_NAME).join("TOKEN.age")).unwrap();
-        let mut prompted = false;
-        let error = set_secret_at(first.path(), "REDIRECTED", b"redirected value", &mut |kind| {
-            assert!(matches!(kind, PassphrasePrompt::Unlock));
-            prompted = true;
-            Ok(passphrase("a passphrase with spaces"))
-        })
-        .unwrap_err();
-        assert!(prompted);
-        assert!(error.contains("does not match the encrypted identity"));
-        assert!(!first.path().join(STORE_NAME).join(SECRETS_NAME).join("REDIRECTED.age").exists());
-        assert_eq!(fs::read(first.path().join(STORE_NAME).join(SECRETS_NAME).join("TOKEN.age")).unwrap(), token_before);
-        assert_eq!(
-            fs::read(first.path().join(STORE_NAME).join(RECIPIENT_NAME)).unwrap(),
-            recipient_text.as_bytes()
-        );
-        assert!(age::decrypt(&replacement_identity, &token_before).is_err());
-
-        if cache_available {
-            assert!(read_cached_identity(&first_data, &original_recipient).unwrap().is_some());
-            assert!(matches!(
-                remove_cached_identity(&first_data).unwrap(),
-                CacheClearResult::Cleared
-            ));
-            assert!(read_cached_identity(&first_data, &original_recipient).unwrap().is_none());
-
-            let second_store = open_store(&open_data_home(second.path(), false).unwrap().unwrap())
-                .unwrap()
-                .unwrap();
-            let second_recipient = read_recipient(&second_store.root).unwrap();
-            assert!(read_cached_identity(&second_data, &second_recipient).unwrap().is_some());
-        } else {
-            std::io::Write::write_all(
-                &mut std::io::stderr().lock(),
-                b"skipped Linux session keyring cache scope assertions: kernel identity cache is unavailable\n",
-            )
-            .unwrap();
-        }
     }
 
     #[test]
@@ -1890,19 +1199,6 @@ mod tests {
         assert_eq!(age::decrypt(&identity, &token_before).unwrap(), b"first");
         assert!(age::decrypt(&planted, &token_before).is_err());
         assert_eq!(list_secrets_at(temp.path()).unwrap(), ["TOKEN"]);
-    }
-
-    #[test]
-    fn documented_identity_cache_timeout_matches_linux_policy() {
-        let documented = include_str!("../README.md")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        let minutes = IDENTITY_CACHE_TTL.as_secs() / 60;
-        assert!(
-            documented.contains(&format!("expires after {minutes} minutes of inactivity")),
-            "README must document the Linux identity cache timeout"
-        );
     }
 
     #[test]

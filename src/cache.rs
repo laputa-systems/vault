@@ -79,6 +79,7 @@ impl UtcTime {
         self.0
     }
 
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn plus(self, duration: Duration) -> Self {
         Self(self.0.saturating_add(duration.as_secs()))
     }
@@ -111,18 +112,21 @@ impl fmt::Display for UtcTime {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CacheExpiry {
     Idle { expires_at: UtcTime },
     Lease { deadline: UtcTime },
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CacheState {
     Locked,
     Unlocked(CacheExpiry),
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl fmt::Display for CacheState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

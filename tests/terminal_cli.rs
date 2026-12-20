@@ -57,6 +57,7 @@ mod unix_pty {
                 NEXT_DATA_HOME.fetch_add(1, Ordering::Relaxed)
             ));
             std::fs::create_dir(&path)?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
             Ok(Self(path))
         }
 
@@ -594,6 +595,151 @@ mod unix_pty {
         .wait_with_output()
         .unwrap();
         assert!(removed.status.success());
+    }
+
+    #[cfg(target_os = "linux")]
+    struct TestChild(Option<Child>);
+
+    #[cfg(target_os = "linux")]
+    impl TestChild {
+        fn finish(mut self) -> std::process::Output {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let child = self.0.as_mut().unwrap();
+                if child.try_wait().unwrap().is_some() {
+                    return self.0.take().unwrap().wait_with_output().unwrap();
+                }
+                assert!(Instant::now() < deadline, "vault child timed out");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for TestChild {
+        fn drop(&mut self) {
+            if let Some(child) = self.0.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    // The real CLI is exercised through a real controlling PTY, not a test-only
+    // authentication path. Only synthetic secrets and passphrases are supplied.
+    #[cfg(target_os = "linux")]
+    fn authenticated(
+        home: &TestDataHome, args: &[&str], input: Option<&[u8]>, prompts: &[(&str, &str)],
+    ) -> std::process::Output {
+        let (mut master, slave) = open_pty().unwrap();
+        let (sender, chunks) = mpsc::channel();
+        let reader_fd = master.try_clone().unwrap();
+        let reader = thread::spawn(move || read_terminal_chunks(reader_fd, sender));
+        let stdin = if input.is_some() { Stdio::piped() } else { Stdio::null() };
+        let mut child = TestChild(Some(launch_with_controlling_tty(&slave, home.path(), args, stdin).unwrap()));
+        drop(slave);
+        if let Some(bytes) = input {
+            child.0.as_mut().unwrap().stdin.take().unwrap().write_all(bytes).unwrap();
+        }
+        let mut transcript = Vec::new();
+        for (prompt, response) in prompts {
+            wait_for_prompt(&mut master, &chunks, &mut transcript, prompt, response).unwrap();
+        }
+        let result = child.finish();
+        drop(master);
+        let transcript = finish_terminal_output(chunks, transcript).unwrap();
+        reader.join().unwrap();
+        for (_, response) in prompts {
+            assert!(!transcript.windows(response.len()).any(|w| w == response.as_bytes()), "passphrase echoed");
+        }
+        result
+    }
+
+    #[cfg(target_os = "linux")]
+    fn headless(home: &TestDataHome, args: &[&str]) -> std::process::Output {
+        TestChild(Some(launch_headless(home.path(), args, Stdio::null()).unwrap())).finish()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn named_lease_lifecycle_is_fully_headless() {
+        let home = TestDataHome::new().unwrap();
+        let passphrase = "synthetic test master passphrase";
+        let auth = [("Master passphrase: ", passphrase)];
+        let run = |args: &[&str]| headless(&home, args);
+        let success = |out: std::process::Output| {
+            assert!(out.status.success(), "expected success, status {:?}, stderr {:?}", out.status, String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let denied = |out: std::process::Output| {
+            assert!(!out.status.success());
+            assert!(out.stdout.is_empty(), "denied request returned data or launched its child");
+        };
+        // Cleanup on panic as well as success; no real store or credentials are used.
+        struct Revoke<'a>(&'a TestDataHome);
+        impl Drop for Revoke<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut child) = launch_headless(self.0.path(), &["lock"], Stdio::null()) {
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while Instant::now() < deadline {
+                        if matches!(child.try_wait(), Ok(Some(_))) { return; }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+        let _revoke = Revoke(&home);
+
+        success(authenticated(&home, &["isset", "A"], Some(b"value-a"), &[
+            ("Create master passphrase: ", passphrase), ("Confirm master passphrase: ", passphrase)
+        ]));
+        success(authenticated(&home, &["isset", "B"], Some(b"value-b"), &auth));
+        denied(run(&["get", "A"]));
+        assert_eq!(success(authenticated(&home, &["get", "A"], None, &auth)), "value-a\n");
+        denied(run(&["get", "A"]));
+        assert_eq!(run(&["status"]).status.code(), Some(1));
+
+        denied(authenticated(&home, &["unlock", "A", "--for", "1h"], None, &[("Master passphrase: ", "incorrect test passphrase")]));
+        denied(run(&["get", "A"]));
+        let a = success(authenticated(&home, &["unlock", "A", "--for", "1h"], None, &auth));
+        assert!(a.starts_with("A: unlocked lease "));
+        assert_eq!(success(run(&["status", "A"])), a);
+        assert_eq!(success(run(&["get", "A"])), "value-a\n");
+        denied(run(&["get", "B"]));
+        denied(run(&["A", "B", "--", "sh", "-c", "printf SHOULD_NOT_RUN"]));
+        assert_eq!(success(run(&["A", "--", "sh", "-c", "printf '%s' \"$A\""])), "value-a");
+        assert_eq!(success(run(&["status", "A"])), a);
+
+        let b = success(authenticated(&home, &["unlock", "B", "--for", "2h"], None, &auth));
+        assert!(b.starts_with("B: unlocked lease "));
+        assert_eq!(success(run(&["status", "A"])), a);
+        assert_eq!(success(run(&["A", "B", "--", "sh", "-c", "printf '%s:%s' \"$A\" \"$B\""])), "value-a:value-b");
+        let renewed = success(authenticated(&home, &["unlock", "A", "--for", "30m"], None, &auth));
+        assert_ne!(renewed, a);
+        assert_eq!(success(run(&["status", "B"])), b);
+        success(run(&["lock", "A"]));
+        denied(run(&["get", "A"]));
+        assert_eq!(success(run(&["get", "B"])), "value-b\n");
+
+        success(authenticated(&home, &["isset", "B"], Some(b"replacement"), &auth));
+        denied(run(&["get", "B"]));
+        success(authenticated(&home, &["unlock", "A", "B", "--for", "1h"], None, &auth));
+        assert_eq!(success(run(&["get", "B"])), "replacement\n");
+        success(run(&["rm", "A"]));
+        denied(run(&["get", "A"]));
+        success(authenticated(&home, &["isset", "A"], Some(b"recreated"), &auth));
+        denied(run(&["get", "A"]));
+        assert_eq!(success(run(&["get", "B"])), "replacement\n");
+        success(run(&["lock"]));
+        denied(run(&["get", "B"]));
+        assert_eq!(run(&["status"]).status.code(), Some(1));
+        success(authenticated(&home, &["unlock", "A", "--for", "1h"], None, &auth));
+        assert_eq!(success(run(&["get", "A"])), "recreated\n");
+        success(run(&["purge"]));
+        assert_eq!(run(&["status"]).status.code(), Some(1));
+        denied(run(&["get", "A"]));
     }
 
     #[cfg(target_os = "linux")]

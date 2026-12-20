@@ -22,7 +22,6 @@ mod lease_cache;
 mod store;
 
 #[cfg(target_os = "linux")]
-#[allow(dead_code)] // P0 draft: retire legacy test helpers after host qualification.
 mod linux;
 
 #[cfg(target_os = "linux")]
