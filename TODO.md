@@ -1,7 +1,15 @@
 Prefix: VLT
-Next: 10
+Next: 11
 
 # Backlog: vault
+
+### VLT-10 · P0 · Named-secret leases only; eliminate store-wide identity caching
+
+- **Area:** security · CLI · Linux/macOS cache · upgrade
+- **Problem:** A normal read or an explicit lease currently retains a store-wide age identity, authorizing unrelated secrets. This violates the required least-privilege boundary.
+- **Recommendation:** Implement only explicit named leases, with independent fixed deadlines, no persistent master identity/passphrase, no implicit unlock, fail-closed noninteractive misses, targeted revocation, mutation invalidation, and legacy cache retirement. Keep existing encrypted store/recovery formats. See [#74](https://github.com/laputa-systems/vault/issues/74).
+- **Acceptance:** Exact-head native macOS arm64 and Linux amd64/arm64 musl verification; negative tests for unrelated keys and mixed exec; expiry, concurrent set/rm/lock, missing/invalid keys, stale daemon, migration, crash and recovery. Remove obsolete identity-cache implementation/tests and fleet callsites; no merge/release before qualification.
+- **Effort:** L
 
 ### VLT-9 · P3 · The macOS idle-cache expiry test fails on m1-max
 

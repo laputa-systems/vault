@@ -1,4 +1,5 @@
 use age::secrecy::{ExposeSecret, SecretString};
+use crate::lease_cache;
 use crate::cache::{CacheExpiry, CacheState, LeaseDuration, UtcTime};
 use crate::store::{
     MAX_IDENTITY_CIPHERTEXT, MAX_IDENTITY_PLAINTEXT, MAX_RECIPIENT_BYTES,
@@ -192,6 +193,7 @@ fn set_secret_at(
         if ciphertext.len() > MAX_SECRET_CIPHERTEXT {
             return Err(format!("vault: {name}: encrypted secret exceeds the storage limit"));
         }
+        lease_cache::lock(&lease_cache::socket(data_home), &[name])?;
         return atomic_write(&store.secrets, &secret_filename(name), &ciphertext);
     }
 
@@ -223,39 +225,90 @@ fn get_secrets_at_with_warning(
 ) -> Result<Vec<String>, String> {
     let data = open_data_home(data_home, false)?
         .ok_or_else(|| "vault: Linux store is not initialized; run vault set NAME".to_owned())?;
+    flock(&data, FlockOperation::LockShared)
+        .map_err(|source| io_error("lock Linux store", source))?;
     let store = open_store(&data)?
         .ok_or_else(|| "vault: Linux store is not initialized; run vault set NAME".to_owned())?;
-    let ciphertexts = names
-        .iter()
+    let ciphertexts = names.iter()
         .map(|name| read_private_file(&store.secrets, &secret_filename(name), MAX_SECRET_CIPHERTEXT))
         .collect::<Result<Vec<_>, _>>()?;
+    // An old keyring is never read. If revocation cannot be verified, do not use
+    // unattended leases; an authenticated one-shot operation can still proceed.
+    let legacy_cleared = match remove_cached_identity(&data) {
+        Ok(_) => true,
+        Err(e) => {
+            report_cache_warning(&mut cache_warning, e);
+            false
+        }
+    };
+    let values = if legacy_cleared {
+        lease_cache::get(&lease_cache::socket(data_home), names)?
+    } else { None };
+    let values = match values {
+        Some(values) => values,
+        None => decrypt_named(&store, names, ciphertexts, prompt)?,
+    };
+    Ok(values.into_iter().map(|mut value| std::mem::take(&mut *value)).collect())
+}
+
+fn decrypt_named(
+    store: &Store,
+    names: &[&str],
+    ciphertexts: Vec<Vec<u8>>,
+    prompt: impl FnOnce(PassphrasePrompt) -> Result<SecretString, String>,
+) -> Result<Vec<Zeroizing<String>>, String> {
     let encrypted_identity = read_private_file(&store.root, IDENTITY_NAME, MAX_IDENTITY_CIPHERTEXT)
         .map_err(|error| format!("vault: cannot read encrypted identity: {error}"))?;
     let recipient = read_recipient(&store.root)?;
-    let cached = match read_cached_identity(&data, &recipient) {
-        Ok(cached) => cached,
-        Err(error) => {
-            report_cache_warning(&mut cache_warning, &error);
-            None
-        }
-    };
-    let leased = matches!(cached, Some(CachedIdentity { expiry: CacheExpiry::Lease { .. }, .. }));
-    let identity = match cached {
-        Some(cached) => cached.identity,
-        None => decrypt_identity(&encrypted_identity, prompt(PassphrasePrompt::Unlock)?)?,
-    };
+    let identity = decrypt_identity(&encrypted_identity, prompt(PassphrasePrompt::Unlock)?)?;
     validate_identity_recipient(&identity, &recipient)?;
+    names.iter().zip(ciphertexts).map(|(name, ciphertext)| {
+        decrypt_secret(&identity, &ciphertext).map_err(|error|
+            format!("vault: {name}: encrypted secret is damaged or cannot be decrypted: {error}"))
+    }).collect()
+}
 
-    let mut values = Vec::with_capacity(ciphertexts.len());
-    for (name, ciphertext) in names.iter().zip(ciphertexts) {
-        values.push(decrypt_secret(&identity, &ciphertext).map_err(|error| {
-            format!("vault: {name}: encrypted secret is damaged or cannot be decrypted: {error}")
-        })?);
-    }
-    if !leased && let Err(error) = cache_idle_identity(&data, &identity) {
-        report_cache_warning(&mut cache_warning, &error);
-    }
-    Ok(values.into_iter().map(|mut value| std::mem::take(&mut *value)).collect())
+pub(crate) fn unlock_named(
+    names: &[&str], lease: LeaseDuration,
+    prompt: impl FnOnce(PassphrasePrompt) -> Result<SecretString, String>,
+) -> Result<UtcTime, String> {
+    if names.is_empty() { return Err("vault: explicit names required".to_owned()); }
+    for name in names { validate_name(name)?; }
+    let data_home = data_home()?;
+    let data = open_data_home(&data_home, false)?
+        .ok_or_else(|| "vault: Linux store is not initialized; run vault set NAME".to_owned())?;
+    flock(&data, FlockOperation::LockExclusive)
+        .map_err(|source| io_error("lock Linux store", source))?;
+    let store = open_store(&data)?
+        .ok_or_else(|| "vault: Linux store is not initialized; run vault set NAME".to_owned())?;
+    remove_cached_identity(&data).map_err(|e| io_error("clear legacy Linux identity cache", e))?;
+    let ciphertexts = names.iter()
+        .map(|name| read_private_file(&store.secrets, &secret_filename(name), MAX_SECRET_CIPHERTEXT))
+        .collect::<Result<Vec<_>, _>>()?;
+    let values = decrypt_named(&store, names, ciphertexts, prompt)?;
+    lease_cache::put(&lease_cache::socket(&data_home), names, &values, lease)
+}
+
+pub(crate) fn lock_named(names: &[&str]) -> Result<(), String> {
+    for name in names { validate_name(name)?; }
+    let home = data_home()?;
+    let Some(data) = open_data_home(&home, false)? else { return Ok(()); };
+    flock(&data, FlockOperation::LockExclusive)
+        .map_err(|e| io_error("lock Linux store", e))?;
+    if open_store(&data)?.is_none() { return Ok(()); }
+    lease_cache::lock(&lease_cache::socket(&home), names)?;
+    remove_cached_identity(&data).map_err(|e| io_error("clear legacy Linux identity cache", e))?;
+    Ok(())
+}
+
+pub(crate) fn named_status(names: &[&str]) -> Result<Vec<(String, UtcTime)>, String> {
+    for name in names { validate_name(name)?; }
+    let home = data_home()?;
+    let Some(data) = open_data_home(&home, false)? else { return Ok(Vec::new()); };
+    flock(&data, FlockOperation::LockShared)
+        .map_err(|e| io_error("lock Linux store", e))?;
+    if open_store(&data)?.is_none() { return Ok(Vec::new()); }
+    lease_cache::status(&lease_cache::socket(&home), names)
 }
 
 fn unlock_at(
@@ -304,6 +357,7 @@ fn delete_secret_at(data_home: &Path, name: &str) -> Result<(), String> {
     let Some(store) = open_store(&data)? else {
         return Err(format!("vault: {name}: not found"));
     };
+    lease_cache::lock(&lease_cache::socket(data_home), &[name])?;
     let filename = secret_filename(name);
     match unlinkat(&store.secrets, filename.as_str(), AtFlags::empty()) {
         Ok(()) => fsync(&store.secrets).map_err(|source| io_error("sync secrets directory", source)),
@@ -331,6 +385,7 @@ fn purge_secrets_at(data_home: &Path) -> Result<usize, String> {
     let Some(store) = open_store(&data)? else {
         return Ok(0);
     };
+    lease_cache::lock(&lease_cache::socket(data_home), &[])?;
     let names = managed_names(&store.secrets, true)?;
     let mut removed = 0;
     for name in names {
@@ -526,14 +581,11 @@ fn verify_file_mode(file: &File, expected: u32, label: &str) -> Result<(), Strin
 }
 
 fn identity_for_existing_write(
-    data: &File,
+    _data: &File,
     store: &Store,
     recipient: &age::x25519::Recipient,
     prompt: &mut impl FnMut(PassphrasePrompt) -> Result<SecretString, String>,
 ) -> Result<age::x25519::Identity, String> {
-    if let Ok(Some(cached)) = read_cached_identity(data, recipient) {
-        return Ok(cached.identity);
-    }
     let encrypted_identity = read_private_file(&store.root, IDENTITY_NAME, MAX_IDENTITY_CIPHERTEXT)
         .map_err(|error| format!("vault: cannot read encrypted identity: {error}"))?;
     let identity = decrypt_identity(&encrypted_identity, prompt(PassphrasePrompt::Unlock)?)?;

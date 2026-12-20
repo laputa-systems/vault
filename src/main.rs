@@ -6,20 +6,23 @@ use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 use age::secrecy::SecretString;
 use zeroize::{Zeroize, Zeroizing};
-use crate::cache::{CacheExpiry, CacheState, LEASE_DURATION_FORMS, LeaseDuration, LeaseDurationError, MAX_LEASE, UtcTime};
+use crate::cache::{LEASE_DURATION_FORMS, LeaseDuration, LeaseDurationError, MAX_LEASE, UtcTime};
 use crate::store::MAX_SECRET_BYTES;
 
 #[cfg(target_os = "macos")]
+#[allow(dead_code)] // P0 draft: retire legacy test helpers after host qualification.
 mod macos;
 
 #[cfg(target_os = "macos")]
 mod secure_enclave;
 
 mod cache;
+mod lease_cache;
 
 mod store;
 
 #[cfg(target_os = "linux")]
+#[allow(dead_code)] // P0 draft: retire legacy test helpers after host qualification.
 mod linux;
 
 #[cfg(target_os = "linux")]
@@ -41,6 +44,7 @@ enum CommandArguments {
     None,
     SecretName,
     LeaseDuration,
+    OptionalNames,
 }
 
 impl CommandArguments {
@@ -48,13 +52,14 @@ impl CommandArguments {
         match self {
             Self::None => "",
             Self::SecretName => " <NAME>",
-            Self::LeaseDuration => " --for <DURATION>",
+            Self::LeaseDuration => " <NAME>... --for <DURATION>",
+            Self::OptionalNames => " [NAME...]",
         }
     }
 
     fn detail(self) -> String {
         match self {
-            Self::None => String::new(),
+            Self::None | Self::OptionalNames => String::new(),
             Self::SecretName => "    NAME: required secret name\n".to_owned(),
             Self::LeaseDuration => format!(
                 "    DURATION: required; days, hours and minutes such as {LEASE_DURATION_FORMS}, at most {}d\n",
@@ -91,14 +96,13 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec { kind: CommandKind::Rm, name: "rm", arguments: CommandArguments::SecretName, usage_exit: UsageExit::LegacyFailure, description: "Delete a secret", notes: &[], example: "vault rm API_KEY" },
     CommandSpec { kind: CommandKind::Ls, name: "ls", arguments: CommandArguments::None, usage_exit: UsageExit::LegacyFailure, description: "List stored secret names", notes: &[], example: "vault ls" },
     CommandSpec { kind: CommandKind::Purge, name: "purge", arguments: CommandArguments::None, usage_exit: UsageExit::LegacyFailure, description: "Delete every secret vault manages", notes: &[], example: "vault purge" },
-    CommandSpec { kind: CommandKind::Unlock, name: "unlock", arguments: CommandArguments::LeaseDuration, usage_exit: UsageExit::Usage, description: "Keep this store's identity cached until DURATION from now; authenticates unless it is already cached", notes: &[
-        "Reads do not extend or shorten the lease; at its deadline the identity is dropped",
-        "A later unlock replaces the deadline; prints unlocked lease EXPIRY; usage errors exit 2",
-    ], example: "vault unlock --for 8h" },
-    CommandSpec { kind: CommandKind::Lock, name: "lock", arguments: CommandArguments::None, usage_exit: UsageExit::LegacyFailure, description: "Remove this store's cached identity, including a lease", notes: &[], example: "vault lock" },
-    CommandSpec { kind: CommandKind::Status, name: "status", arguments: CommandArguments::None, usage_exit: UsageExit::Usage, description: "Print this store's identity cache state without authenticating", notes: &[
-        "Prints locked (exit 1), unlocked idle EXPIRY or unlocked lease EXPIRY (exit 0)",
-        "EXPIRY is UTC, such as 2026-12-14T18:00:00Z; each read moves an idle EXPIRY",
+    CommandSpec { kind: CommandKind::Unlock, name: "unlock", arguments: CommandArguments::LeaseDuration, usage_exit: UsageExit::Usage, description: "Authenticate and lease only explicitly named existing secrets", notes: &[
+        "Reads never extend leases; no implicit or store-wide unlock",
+        "A later unlock replaces only the named deadlines; usage errors exit 2",
+    ], example: "vault unlock API_KEY --for 8h" },
+    CommandSpec { kind: CommandKind::Lock, name: "lock", arguments: CommandArguments::OptionalNames, usage_exit: UsageExit::Usage, description: "Revoke named leases, or all leases when no names are given", notes: &[], example: "vault lock" },
+    CommandSpec { kind: CommandKind::Status, name: "status", arguments: CommandArguments::OptionalNames, usage_exit: UsageExit::Usage, description: "Print named lease status without authenticating", notes: &[
+        "Exit 0 if all requested keys (or any key when none requested) are leased; 1 otherwise",
         "Exits 2 on a usage error or when the state cannot be read",
     ], example: "vault status" },
     #[cfg(target_os = "macos")]
@@ -340,10 +344,15 @@ fn run(args: &[String]) -> Result<ExitCode, CliError> {
         }
         return Ok(ExitCode::SUCCESS);
     }
-    #[cfg(target_os = "macos")]
-    if args[0] == storage::CACHE_DAEMON_ARG {
-        cmd_cache_daemon(&args[1..])?;
-        return Ok(ExitCode::SUCCESS);
+    if args[0] == lease_cache::DAEMON_ARG {
+        if args.len() != 2 {
+            return Err(CliError::Usage("vault: named lease daemon requires a socket path".to_owned()));
+        }
+        return lease_cache::run(std::path::Path::new(&args[1]))
+            .map(|()| ExitCode::SUCCESS).map_err(CliError::Storage);
+    }
+    if args[0] == "__cache-daemon" {
+        return Err(CliError::Usage("vault: legacy identity-cache daemon is retired".to_owned()));
     }
     exec_mode(args)
 }
@@ -353,6 +362,7 @@ fn validate_command(spec: &CommandSpec, args: &[String]) -> Result<(), CliError>
         CommandArguments::SecretName => require_exact_name(args, spec.name).map(|_| ()),
         CommandArguments::None => require_no_args(args, spec.name),
         CommandArguments::LeaseDuration => parse_unlock_args(args).map(|_| ()),
+        CommandArguments::OptionalNames => validate_lease_names(args).map(|_| ()),
     };
     match (result, spec.usage_exit) {
         (Err(CliError::InvalidInput(message)), UsageExit::Usage) => {
@@ -483,51 +493,69 @@ fn cmd_purge(args: &[String]) -> Result<(), CliError> {
     cmd_purge_with(args, storage::purge_secrets)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn cmd_lock(args: &[String]) -> Result<(), CliError> {
-    require_no_args(args, "lock")?;
-    match storage::clear_identity_cache().map_err(CliError::Storage)? {
-        storage::CacheClearResult::Cleared => write_stdout(b"identity cache cleared\n"),
-        storage::CacheClearResult::AlreadyClear => write_stdout(b"identity cache already clear\n"),
+fn validate_lease_names(args: &[String]) -> Result<Vec<&str>, CliError> {
+    let mut names = Vec::new();
+    for name in args {
+        if name.is_empty() || name.starts_with('-') || name.contains(['*', '?', '[', ']']) ||
+            name.chars().any(char::is_control) || names.contains(&name.as_str()) {
+            return Err(CliError::InvalidInput(format!("vault: expected a distinct literal secret name, got {name:?}")));
+        }
+        names.push(name.as_str());
     }
+    if names.len() > 128 {
+        return Err(CliError::InvalidInput("vault: at most 128 names per request".to_owned()));
+    }
+    Ok(names)
+}
+
+fn cmd_lock(args: &[String]) -> Result<(), CliError> {
+    let names = validate_lease_names(args)?;
+    storage::lock_named(&names).map_err(CliError::Storage)?;
+    write_stdout(b"leases cleared\n")
 }
 
 fn cmd_unlock(args: &[String]) -> Result<(), CliError> {
-    let lease = parse_unlock_args(args)?;
-    let deadline = unlock_store(lease)?;
-    write_stdout(format!("{}\n", CacheState::Unlocked(CacheExpiry::Lease { deadline })).as_bytes())
+    let (names, lease) = parse_unlock_args(args)?;
+    let deadline = unlock_store(&names, lease)?;
+    for name in names {
+        write_stdout(format!("{name}: unlocked lease {deadline}\n").as_bytes())?;
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
-fn unlock_store(lease: LeaseDuration) -> Result<UtcTime, CliError> {
-    storage::unlock_for(lease).map_err(CliError::Storage)
+fn unlock_store(names: &[&str], lease: LeaseDuration) -> Result<UtcTime, CliError> {
+    storage::unlock_named(names, lease).map_err(CliError::Storage)
 }
 
 #[cfg(target_os = "linux")]
-fn unlock_store(lease: LeaseDuration) -> Result<UtcTime, CliError> {
-    storage::unlock_for(lease, prompt_master_passphrase).map_err(CliError::Storage)
+fn unlock_store(names: &[&str], lease: LeaseDuration) -> Result<UtcTime, CliError> {
+    storage::unlock_named(names, lease, prompt_master_passphrase).map_err(CliError::Storage)
 }
 
-fn parse_unlock_args(args: &[String]) -> Result<LeaseDuration, CliError> {
-    let mut lease = None;
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        let value = match arg.strip_prefix("--for=") {
-            Some(value) => value,
-            None if arg == "--for" => args
-                .next()
-                .map(String::as_str)
-                .ok_or_else(|| unlock_usage_error("--for requires a DURATION"))?,
-            None => return Err(unlock_usage_error(&format!("unexpected argument '{arg}'"))),
-        };
-        if lease.is_some() {
-            return Err(unlock_usage_error("--for may be given only once"));
-        }
-        let parsed = LeaseDuration::parse(value)
-            .map_err(|error| unlock_usage_error(&lease_duration_problem(value, error)))?;
-        lease = Some(parsed);
+fn parse_unlock_args(args: &[String]) -> Result<(Vec<&str>, LeaseDuration), CliError> {
+    let Some(flag) = args.iter().position(|arg| arg == "--for" || arg.starts_with("--for=")) else {
+        return Err(unlock_usage_error("missing --for DURATION"));
+    };
+    let names = validate_lease_names(&args[..flag])
+        .map_err(|e| unlock_usage_error(&e.to_string()))?;
+    if names.is_empty() {
+        return Err(unlock_usage_error("at least one explicit secret name is required"));
     }
-    lease.ok_or_else(|| unlock_usage_error("missing --for DURATION"))
+    let value = if let Some(value) = args[flag].strip_prefix("--for=") {
+        if args.len() != flag + 1 {
+            return Err(unlock_usage_error("unexpected argument after duration"));
+        }
+        value
+    } else {
+        if args.len() != flag + 2 {
+            return Err(unlock_usage_error("--for requires exactly one DURATION"));
+        }
+        args[flag + 1].as_str()
+    };
+    let lease = LeaseDuration::parse(value)
+        .map_err(|error| unlock_usage_error(&lease_duration_problem(value, error)))?;
+    Ok((names, lease))
 }
 
 fn lease_duration_problem(value: &str, error: LeaseDurationError) -> String {
@@ -548,17 +576,28 @@ fn unlock_usage_error(problem: &str) -> CliError {
 }
 
 fn cmd_status(args: &[String]) -> Result<ExitCode, CliError> {
-    if !args.is_empty() {
-        return Err(CliError::Usage(
-            "vault: status takes no arguments (see vault status --help)".to_owned(),
-        ));
+    let names = validate_lease_names(args)?;
+    let states = storage::named_status(&names).map_err(CliError::StatusUnavailable)?;
+    if names.is_empty() {
+        if states.is_empty() {
+            write_stdout(b"locked\n")?;
+        } else {
+            for (name, deadline) in &states {
+                write_stdout(format!("{name}: unlocked lease {deadline}\n").as_bytes())?;
+            }
+        }
+    } else {
+        for name in &names {
+            match states.iter().find(|(key, _)| key == name) {
+                Some((_, deadline)) => write_stdout(format!("{name}: unlocked lease {deadline}\n").as_bytes())?,
+                None => write_stdout(format!("{name}: locked\n").as_bytes())?,
+            }
+        }
     }
-    let state = storage::identity_cache_state().map_err(CliError::StatusUnavailable)?;
-    write_stdout(format!("{state}\n").as_bytes())
-        .map_err(|error| CliError::StatusUnavailable(error.to_string()))?;
-    Ok(match state {
-        CacheState::Locked => ExitCode::from(STATUS_LOCKED_EXIT),
-        CacheState::Unlocked(_) => ExitCode::SUCCESS,
+    Ok(if (names.is_empty() && !states.is_empty()) || (!names.is_empty() && states.len() == names.len()) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(STATUS_LOCKED_EXIT)
     })
 }
 
@@ -629,12 +668,6 @@ fn prompt_master_passphrase(prompt: linux::PassphrasePrompt) -> Result<SecretStr
 #[cfg(target_os = "macos")]
 fn prompt_recovery_passphrase(prompt: macos::RecoveryPrompt) -> Result<SecretString, String> {
     read_passphrase(prompt.prompt(), "recovery").map_err(|error| error.to_string())
-}
-
-#[cfg(target_os = "macos")]
-fn cmd_cache_daemon(args: &[String]) -> Result<(), CliError> {
-    require_no_args(args, storage::CACHE_DAEMON_ARG)?;
-    storage::run_cache_daemon().map_err(CliError::Storage)
 }
 
 #[cfg(target_os = "macos")]

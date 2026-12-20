@@ -573,62 +573,10 @@ mod unix_pty {
         .unwrap()
         .wait_with_output()
         .unwrap();
-        let cache_available = !String::from_utf8_lossy(&exec_terminal_output)
-            .contains("identity cache unavailable");
-        if cache_available {
-            assert!(cached_get.status.success());
-            assert_eq!(cached_get.stdout, b"pipe-secret\n");
-            assert!(cached_get.stderr.is_empty());
-
-            let locked = launch_headless(data_home.path(), &["lock"], Stdio::null())
-                .unwrap()
-                .wait_with_output()
-                .unwrap();
-            assert!(locked.status.success());
-            assert_eq!(locked.stdout, b"identity cache cleared\n");
-
-            let revoked_get = launch_headless(
-                data_home.path(),
-                &["get", "TOKEN"],
-                Stdio::null(),
-            )
-            .unwrap()
-            .wait_with_output()
-            .unwrap();
-            assert!(!revoked_get.status.success());
-            assert!(String::from_utf8_lossy(&revoked_get.stderr)
-                .contains("controlling terminal is required"));
-        } else {
-            assert!(!cached_get.status.success());
-            assert!(String::from_utf8_lossy(&cached_get.stderr)
-                .contains("controlling terminal is required"));
-            let lock = launch_headless(data_home.path(), &["lock"], Stdio::null())
-                .unwrap()
-                .wait_with_output()
-                .unwrap();
-            if lock.status.success() {
-                let stdout = String::from_utf8_lossy(&lock.stdout);
-                assert!(
-                    stdout == "identity cache cleared\n"
-                        || stdout == "identity cache already clear\n",
-                    "unexpected lock output: {stdout:?}"
-                );
-            } else {
-                assert!(String::from_utf8_lossy(&lock.stderr)
-                    .contains("clear Linux identity cache failed"));
-            }
-            let revoked_get = launch_headless(
-                data_home.path(),
-                &["get", "TOKEN"],
-                Stdio::null(),
-            )
-            .unwrap()
-            .wait_with_output()
-            .unwrap();
-            assert!(!revoked_get.status.success());
-            assert!(String::from_utf8_lossy(&revoked_get.stderr)
-                .contains("controlling terminal is required"));
-        }
+        assert!(!cached_get.status.success(), "ordinary read must not create a lease");
+        assert!(cached_get.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&cached_get.stderr)
+            .contains("controlling terminal is required"));
 
         let listed = launch_headless(data_home.path(), &["ls"], Stdio::null())
             .unwrap()

@@ -42,24 +42,39 @@ environment and standard streams, and vault returns the child's exit status.
 ## Unlock for unattended work
 
 ```sh
-vault unlock --for 8h
+vault unlock API_KEY --for 8h
+vault unlock GITHUB_TOKEN VERCEL_TOKEN --for 2h
 vault status
+vault status API_KEY
+vault lock API_KEY
 vault lock
 ```
 
-`unlock --for DURATION` authenticates unless the identity is already cached,
-then keeps this store's identity cached until the deadline it prints, such as
-`unlocked lease 2026-12-14T18:00:00Z`. Reads during the lease neither extend
-nor shorten it. At the deadline vault drops the identity, and the next read
-authenticates again. DURATION is days, hours and minutes in that order, each optional,
-such as `30m`, `8h`, `1h30m` or `7d`, and at most `30d`. A later `unlock` replaces the
-deadline, and `vault lock` ends the lease.
+Every unlock requires one or more explicit literal names and fresh authentication.
+Only those existing secret values are retained in a volatile per-store daemon;
+the master age identity and passphrase are never retained across operations.
+There is no implicit idle cache, global unlock, wildcard, or `--all`.
+A normal authenticated read does not create a lease. A noninteractive read or
+exec with any unleased name fails rather than granting new authorization.
 
-`status` prints one line without authenticating: `locked`,
-`unlocked idle EXPIRY` or `unlocked lease EXPIRY`, where EXPIRY is a UTC time.
-Each read moves an idle EXPIRY. `status` exits 0 when unlocked, 1 when locked,
-and 2 when the state cannot be read. `unlock` and `status` exit 2 on usage
-errors.
+Each lease has a fixed deadline, independent of other names. Reads do not extend
+it. Re-unlocking a named key replaces its deadline, leaving other leases intact.
+DURATION uses days, hours and minutes in that order, up to 30d. The draft daemon
+limits the active cache to 128 names and 64 MiB of secret values.
+
+`status` lists named leases, or prints per-name state if names are supplied.
+It exits 0 when every requested key is leased (or at least one lease exists
+when no names are given), 1 otherwise, and 2 on usage/state errors.
+`lock NAME...` revokes those names; argumentless `lock` revokes all.
+Successful replacement/removal invalidates the affected lease; purge and
+recovery revoke all. A daemon exit discards leases.
+
+**Upgrade boundary:** before switching binaries, stop unattended work, run
+`vault lock` with the old binary for each store, and remove old versions from
+PATH. The new binary never uses the legacy identity cache and attempts to clear
+it; Linux requires successful legacy-keyring retirement before granting or
+using named leases. Existing copies of a previously exposed identity cannot
+be recalled. This draft does not rotate old identities or credentials.
 
 ## macOS storage and recovery
 
@@ -77,53 +92,39 @@ Enclave identity file cannot be used on another Mac by itself. Run
 Vault no longer reads or writes Keychain items; macOS secrets are available only
 from the age store.
 
-The first read asks for device-owner authentication. After unlocking, vault
-caches the decrypted identity in a per-store background daemon. The cache
-expires after 15 minutes of inactivity. During a lease the daemon keeps the
-identity until the lease deadline instead. `vault lock` clears this store's
-cached identity and any lease. A cache daemon started by an older vault does
-not understand the current cache protocol, so the first command that reaches it
-stops it, and the next read asks for authentication again.
+A locked secret read authenticates once using a controlling terminal and
+device-owner authentication. The master identity is used only for that
+operation. The named-lease daemon uses a distinct socket and never receives
+the master identity. Recovery clears named leases before replacing the sidecar.
 
 ## Linux storage and recovery
 
 Linux encrypts secrets with age and protects the identity with a master
-passphrase. The first stored secret asks you to create and confirm the
-passphrase. The first read asks for it. After unlocking, vault caches the
-identity in the Linux user-session keyring. The cache expires after 15 minutes
-of inactivity. A lease stores the identity under a separate key whose kernel
-timeout is the lease deadline, and reads during the lease do not refresh it.
-Losing the passphrase makes that store unrecoverable.
+passphrase. The first stored secret asks you to create and confirm it. Reads of
+unleased names and every explicit unlock require the passphrase. Losing it makes
+that store unrecoverable.
 
 The default store is `$HOME/.local/share/vault`, or `$XDG_DATA_HOME/vault` when
 `XDG_DATA_HOME` is absolute. Back up the complete directory and retain the
-passphrase separately. `vault lock` removes this store's cached identity from
-the user-session keyring, including a lease. Replacing or rewrapping
-`identity.age` does not revoke an identity already in the cache.
+passphrase separately.
 
 ## Limits
 
 Secret values are limited to 16 MiB and must be valid UTF-8. Secret names and
-public recipient metadata are visible. On macOS, another same-user process can
-copy the opaque sidecar and request its own device-owner authentication. Within
-15 minutes of a read, it can also read the cached identity from the daemon
-without authenticating. On Linux, the user-session keyring is shared across
-independent sessions for the same UID. A process with access can read and
-retain the complete decrypted identity beyond its 15-minute keyring timeout.
-A lease widens this window on both platforms: until its deadline, up to 30
-days, any same-user process can read the cached identity without
-authenticating, whether or not vault is in use.
-`vault lock` removes the store's cached identity but cannot erase copies
-already made or guarantee physical erasure. A same-user process with write
-access to the store can replace the public recipient. A later write uses a cached
-identity only when its public key is that recipient. Otherwise it asks for the
-master passphrase on Linux, or for device-owner authentication on macOS, and
-fails without writing a secret or replacing the recipient when the unlocked
-identity does not match. Reads fail until the recipient matches the identity
-again. Removing a
-secret does not securely erase storage media. `get` prints secrets to stdout.
-Exec mode places them in child environment variables, which other same-user
-processes may be able to inspect.
+public recipient metadata are visible. The cache is not a same-UID sandbox:
+processes running as the owner can read authorized values during their leases,
+and may retain copies beyond expiry. No master identity is cached, but a
+same-user process may interfere with the store or running processes. An old
+binary or previously copied identity is outside the new lease boundary.
+Do not run old and new binaries concurrently.
+
+Secret values in the cache are volatile process memory, not deliberately
+written to disk; OS swap, dumps, and physical erasure are separate concerns.
+A same-user process with write access to the store can replace files; the
+normal authenticated write path verifies the identity against the recipient.
+Removing a secret does not securely erase storage media. `get` prints secrets
+to stdout. Exec mode places secrets in child environment variables, which
+other same-user processes may be able to inspect.
 
 ## License
 
