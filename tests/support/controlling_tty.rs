@@ -40,6 +40,13 @@ pub(crate) fn open_pty() -> io::Result<(File, File)> {
             File::from_raw_fd(slave),
         )
     };
+    // openpty returns inheritable descriptors. Leave only the explicit stdio
+    // duplicate in the CLI; otherwise a long-lived daemon can keep the PTY open.
+    for terminal in [&master, &slave] {
+        let flags = rustix::io::fcntl_getfd(terminal).map_err(io::Error::from)?;
+        rustix::io::fcntl_setfd(terminal, flags | rustix::io::FdFlags::CLOEXEC)
+            .map_err(io::Error::from)?;
+    }
     let mut settings = tcgetattr(&slave).map_err(io::Error::from)?;
     settings.input_modes &= !InputModes::ISTRIP;
     tcsetattr(&slave, OptionalActions::Now, &settings).map_err(io::Error::from)?;
@@ -65,4 +72,13 @@ pub(crate) fn launch_binary_with_controlling_tty(
         });
     }
     command.spawn()
+}
+
+#[test]
+fn pty_pair_does_not_survive_exec() {
+    let (master, slave) = open_pty().unwrap();
+    for terminal in [&master, &slave] {
+        let flags = rustix::io::fcntl_getfd(terminal).unwrap();
+        assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
+    }
 }
