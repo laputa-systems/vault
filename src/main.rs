@@ -1395,8 +1395,9 @@ mod tests {
                 output.extend_from_slice(&buf[..n]);
             }
             fs::write(root.join("release"), b"yes").unwrap();
-            drop(child.2.take());
+            // Closing the last PTY master triggers a Darwin hangup.
             let status = wait(&mut child);
+            drop(child.2.take());
             let mut stdout = String::new();
             child.0.stdout.take().unwrap().read_to_string(&mut stdout).unwrap();
             assert!(status.success(), "{case}: {status}: {stdout}: {}", String::from_utf8_lossy(&output));

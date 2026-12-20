@@ -2286,7 +2286,7 @@ mod tests {
     }
 
     #[test]
-    fn set_secret_uses_a_matching_cache_without_secure_enclave_unwrap() {
+    fn matching_legacy_cache_does_not_authorize_a_write_without_secure_enclave() {
         let test_dir = TestDir::new();
         let socket = cache_socket_path(test_dir.path()).expect("test store cache socket path must fit");
         let store = test_dir.path().join(STORE_NAME);
@@ -2296,7 +2296,6 @@ mod tests {
         let identity = age::x25519::Identity::generate();
         let recipient = identity.to_public();
         let private_key = identity.to_string();
-        let private_key_text = private_key.expose_secret().to_owned();
         let mut recovery_bytes = private_key.expose_secret().as_bytes().to_vec();
         recovery_bytes.push(b'\n');
         let encrypted_identity = crate::store::encrypt_identity(
@@ -2312,7 +2311,7 @@ mod tests {
 
         let recipient_text = recipient.to_string();
         let connect = socket.clone();
-        std::thread::spawn(move || {
+        let cache = std::thread::spawn(move || {
             serve_cache(
                 &connect,
                 recipient_text,
@@ -2325,14 +2324,15 @@ mod tests {
         assert!(fetch_cached_identity(&socket, &recipient).unwrap().is_some());
 
         let write = set_secret_at(test_dir.path(), "TOKEN", b"from-cache", |_| {
-            panic!("a warm matching cache does not ask for the recovery passphrase")
+            panic!("an existing store must not prompt for a new recovery passphrase")
         });
-        let _ = clear_identity_cache_at(&socket);
-        write.unwrap();
+        let cleanup = clear_identity_cache_at(&socket);
+        cache.join().unwrap();
 
-        let ciphertext = fs::read(secrets.join(secret_filename("TOKEN").unwrap())).unwrap();
-        let restored = age::x25519::Identity::from_str(&private_key_text).unwrap();
-        assert_eq!(age::decrypt(&restored, &ciphertext).unwrap(), b"from-cache");
+        let error = write.unwrap_err();
+        assert!(error.starts_with("vault: Secure Enclave sidecar is corrupt:"), "{error}");
+        assert!(matches!(cleanup.unwrap(), CacheClearResult::AlreadyClear));
+        assert!(!secrets.join(secret_filename("TOKEN").unwrap()).exists());
     }
 
     #[test]
