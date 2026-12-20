@@ -4,7 +4,9 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-P0 VLT-10 ([#74](https://github.com/laputa-systems/vault/issues/74)) supersedes the store-wide lease campaign. Draft implementation on `p0/named-secret-leases`; Linux CI qualification and macOS hardware qualification remain open. Linux development and verification must be fully unattended with synthetic stores and a real PTY; no owner-only Linux gate. The two Linux PR jobs must test the verified static distribution binaries as well as the test build. The macOS software-only job does not qualify hardware authentication. No release until verified.
+P0 VLT-10 ([#74](https://github.com/laputa-systems/vault/issues/74)) supersedes store-wide leases. The named implementation is on main from [#75](https://github.com/laputa-systems/vault/pull/75); follow-up verification stays draft in [#77](https://github.com/laputa-systems/vault/pull/77). At `2cfa658055163fdacf908476025c3497c7a9a5d7`, [CI](https://github.com/laputa-systems/vault/actions/runs/50673063143) and [Lint](https://github.com/laputa-systems/vault/actions/runs/50673063092) passed. Both Linux musl architectures ran 56 unit, 27 CLI and 9 terminal tests, the pinned rage interoperability check, static distribution verification, and the real optimized PTY lifecycle. Warm leased reads measured p50/p95 about 20.5/30.5 ms on both hosts, including process startup. macOS software ran 68 unit, 30 CLI and 4 terminal tests without failures; two hardware-only tests were not run.
+
+The next exact draft must also pass repeated concurrent Linux lifecycle cases. Final owner verification is native macOS arm64 Secure Enclave authentication and recovery only. Do not release until qualified. The indexed consumer audit found one old unnamed-unlock example in the OpenRouter worker diagnostic; [usr #268](https://github.com/joshuarli/usr/pull/268) corrects the example without changing how credentials are read.
 
 ## Sequence
 

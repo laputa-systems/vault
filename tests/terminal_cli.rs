@@ -189,6 +189,15 @@ mod unix_pty {
         response: &str,
         raw: bool,
     ) -> io::Result<()> {
+        observe_prompt(master, chunks, output, prompt, raw)?;
+        master.write_all(response.as_bytes())?;
+        master.write_all(b"\n")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn observe_prompt(
+        master: &File, chunks: &Receiver<Vec<u8>>, output: &mut Vec<u8>, prompt: &str, raw: bool,
+    ) -> io::Result<()> {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !output
             .windows(prompt.len())
@@ -211,9 +220,7 @@ mod unix_pty {
         } else {
             LocalModes::ECHO
         };
-        wait_for_disabled_modes(master, modes)?;
-        master.write_all(response.as_bytes())?;
-        master.write_all(b"\n")
+        wait_for_disabled_modes(master, modes)
     }
 
     #[cfg(target_os = "linux")]
@@ -616,11 +623,38 @@ mod unix_pty {
             let deadline = Instant::now() + Duration::from_secs(30);
             loop {
                 let child = self.0.as_mut().unwrap();
-                if child.try_wait().unwrap().is_some() {
-                    return self.0.take().unwrap().wait_with_output().unwrap();
+                if let Some(status) = child.try_wait().unwrap() {
+                    return std::process::Output {
+                        status,
+                        stdout: child.stdout.take().map_or_else(Vec::new, |pipe| drain_child_pipe(pipe, deadline)),
+                        stderr: child.stderr.take().map_or_else(Vec::new, |pipe| drain_child_pipe(pipe, deadline)),
+                    };
                 }
                 assert!(Instant::now() < deadline, "vault child timed out");
                 thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn drain_child_pipe(mut pipe: impl Read + std::os::fd::AsFd, deadline: Instant) -> Vec<u8> {
+        use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+        fcntl_setfl(&pipe, fcntl_getfl(&pipe).unwrap() | OFlags::NONBLOCK).unwrap();
+        let mut output = Vec::new();
+        let mut chunk = [0; 1024];
+        loop {
+            assert!(Instant::now() < deadline, "vault child output did not close");
+            match pipe.read(&mut chunk) {
+                Ok(0) => return output,
+                Ok(n) => {
+                    output.extend_from_slice(&chunk[..n]);
+                    assert!(output.len() <= 4096, "unexpectedly large synthetic test output");
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => panic!("read vault child output: {error}"),
             }
         }
     }
@@ -635,37 +669,107 @@ mod unix_pty {
         }
     }
 
-    // The real CLI is exercised through a real controlling PTY, not a test-only
-    // authentication path. Only synthetic secrets and passphrases are supplied.
+    // Real authentication with the option to start another process while one
+    // command is waiting at a normal prompt. No auth or daemon test mode.
+    #[cfg(target_os = "linux")]
+    struct PendingAuth {
+        child: TestChild,
+        master: File,
+        chunks: Receiver<Vec<u8>>,
+        reader: thread::JoinHandle<()>,
+        transcript: Vec<u8>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl PendingAuth {
+        fn start(home: &TestDataHome, args: &[&str], input: Option<&[u8]>, pty: (File, File)) -> Self {
+            let (master, slave) = pty;
+            let (sender, chunks) = mpsc::channel();
+            let reader_fd = master.try_clone().unwrap();
+            let stdin = if input.is_some() { Stdio::piped() } else { Stdio::null() };
+            let mut child = TestChild(Some(launch_with_controlling_tty(&slave, home.path(), args, stdin).unwrap()));
+            let reader = thread::spawn(move || read_terminal_chunks(reader_fd, sender));
+            drop(slave);
+            if let Some(bytes) = input {
+                child.0.as_mut().unwrap().stdin.take().unwrap().write_all(bytes).unwrap();
+            }
+            Self { child, master, chunks, reader, transcript: Vec::new() }
+        }
+
+        fn observe(&mut self, prompt: &str) {
+            observe_prompt(&self.master, &self.chunks, &mut self.transcript, prompt, true).unwrap();
+        }
+
+        fn answer(&mut self, response: &str) {
+            self.master.write_all(response.as_bytes()).unwrap();
+            self.master.write_all(b"\n").unwrap();
+        }
+
+        fn finish(self, prompts: &[(&str, &str)]) -> std::process::Output {
+            let Self { child, master, chunks, reader, transcript } = self;
+            let mut result = child.finish();
+            drop(master);
+            let transcript = finish_terminal_output(chunks, transcript).unwrap();
+            reader.join().unwrap();
+            for (_, response) in prompts {
+                assert!(!transcript.windows(response.len()).any(|w| w == response.as_bytes()), "passphrase echoed");
+            }
+            if !result.status.success() {
+                result.stderr.extend_from_slice(&transcript);
+            }
+            result
+        }
+    }
+
     #[cfg(target_os = "linux")]
     fn authenticated(
         home: &TestDataHome, args: &[&str], input: Option<&[u8]>, prompts: &[(&str, &str)],
     ) -> std::process::Output {
-        let (mut master, slave) = open_pty().unwrap();
-        let (sender, chunks) = mpsc::channel();
-        let reader_fd = master.try_clone().unwrap();
-        let reader = thread::spawn(move || read_terminal_chunks(reader_fd, sender));
-        let stdin = if input.is_some() { Stdio::piped() } else { Stdio::null() };
-        let mut child = TestChild(Some(launch_with_controlling_tty(&slave, home.path(), args, stdin).unwrap()));
-        drop(slave);
-        if let Some(bytes) = input {
-            child.0.as_mut().unwrap().stdin.take().unwrap().write_all(bytes).unwrap();
-        }
-        let mut transcript = Vec::new();
+        let mut pending = PendingAuth::start(home, args, input, open_pty().unwrap());
         for (prompt, response) in prompts {
-            wait_for_prompt(&mut master, &chunks, &mut transcript, prompt, response).unwrap();
+            pending.observe(prompt);
+            pending.answer(response);
         }
-        let mut result = child.finish();
-        drop(master);
-        let transcript = finish_terminal_output(chunks, transcript).unwrap();
-        reader.join().unwrap();
-        for (_, response) in prompts {
-            assert!(!transcript.windows(response.len()).any(|w| w == response.as_bytes()), "passphrase echoed");
-        }
-        if !result.status.success() {
-            result.stderr.extend_from_slice(&transcript);
-        }
-        result
+        pending.finish(prompts)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn overlapping_auth(
+        home: &TestDataHome,
+        first: (&[&str], Option<&[u8]>),
+        second: (&[&str], Option<&[u8]>),
+        passphrase: &str,
+    ) -> (std::process::Output, std::process::Output) {
+        let login = "Master passphrase: ";
+        let prompts = [(login, passphrase)];
+        let first_pty = open_pty().unwrap();
+        let second_pty = open_pty().unwrap();
+        let mut first = PendingAuth::start(home, first.0, first.1, first_pty);
+        // The first command holds the store lock at its prompt.
+        first.observe(login);
+        let mut second = PendingAuth::start(home, second.0, second.1, second_pty);
+        assert!(second.child.0.as_mut().unwrap().try_wait().unwrap().is_none());
+        first.answer(passphrase);
+        let first = first.finish(&prompts);
+        second.observe(login);
+        second.answer(passphrase);
+        (first, second.finish(&prompts))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn overlapping_read_and_change(
+        home: &TestDataHome, change: &[&str],
+    ) -> (std::process::Output, std::process::Output) {
+        use rustix::fs::{FlockOperation, flock};
+        let gate = File::open(home.path()).unwrap();
+        flock(&gate, FlockOperation::LockExclusive).unwrap();
+        let mut read = TestChild(Some(launch_headless(home.path(), &["get", "A"], Stdio::null()).unwrap()));
+        let mut change = TestChild(Some(launch_headless(home.path(), change, Stdio::null()).unwrap()));
+        // Both public operations are in flight before the store is available.
+        assert!(read.0.as_mut().unwrap().try_wait().unwrap().is_none());
+        assert!(change.0.as_mut().unwrap().try_wait().unwrap().is_none());
+        drop(gate);
+        (read.finish(), change.finish())
     }
 
     #[cfg(target_os = "linux")]
@@ -835,6 +939,61 @@ mod unix_pty {
             timing("authenticated_unlock_with_first_daemon", &mut [first_unlock]);
             timing("authenticated_unlock_with_daemon_restart", &mut [restart_unlock]);
         }
+
+        for _ in 0..3 {
+            let race = TestDataHome::new().unwrap();
+            let _race_revoke = Revoke(&race);
+            let run = |args: &[&str]| headless(&race, args);
+            success(authenticated(&race, &["isset", "A"], Some(b"original"), &[
+                ("Create master passphrase: ", passphrase), ("Confirm master passphrase: ", passphrase)
+            ]));
+            success(authenticated(&race, &["isset", "B"], Some(b"control"), &auth));
+            assert_eq!(run(&["status"]).status.code(), Some(1));
+            let unlock_a = (&["unlock", "A", "--for", "1h"][..], None);
+            let set_a = (&["isset", "A"][..], Some(b"replacement".as_slice()));
+            let (a, b) = overlapping_auth(
+                &race, unlock_a, (&["unlock", "B", "--for", "2h"], None), passphrase,
+            );
+            assert_eq!(success(run(&["status", "A"])), success(a));
+            let b = success(b);
+            assert_eq!(success(run(&["status", "B"])), b);
+            assert_eq!(success(run(&["get", "A"])), "original\n");
+
+            let (a, set) = overlapping_auth(&race, unlock_a, set_a, passphrase);
+            success(a);
+            success(set);
+            denied(run(&["get", "A"]));
+
+            let (set, a) = overlapping_auth(&race, set_a, unlock_a, passphrase);
+            success(set);
+            assert_eq!(success(run(&["status", "A"])), success(a));
+            assert_eq!(success(run(&["get", "A"])), "replacement\n");
+
+            for (change, missing) in [(["lock", "A"], false), (["rm", "A"], true)] {
+                success(authenticated(&race, unlock_a.0, None, &auth));
+                let (raced, changed) = overlapping_read_and_change(&race, &change);
+                success(changed);
+                let check_denial = |out: std::process::Output| {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let expected = if missing { "not found" } else { "controlling terminal is required" };
+                    assert!(stderr.contains(expected), "unexpected denial: {stderr}");
+                    denied(out);
+                };
+                if raced.status.success() {
+                    assert_eq!(raced.stdout, b"replacement\n");
+                } else {
+                    check_denial(raced);
+                }
+                check_denial(run(&["get", "A"]));
+                assert_eq!(run(&["status", "A"]).status.code(), Some(1));
+                assert_eq!(success(run(&["get", "B"])), "control\n");
+                assert_eq!(success(run(&["status", "B"])), b);
+            }
+            success(authenticated(&race, &["isset", "A"], Some(b"new"), &auth));
+            denied(run(&["get", "A"]));
+            success(run(&["purge"]));
+        }
+        eprintln!("vault concurrent named lifecycle: 3 rounds passed");
     }
 
     #[cfg(target_os = "linux")]
