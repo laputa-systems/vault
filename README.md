@@ -132,7 +132,8 @@ other same-user processes may be able to inspect.
 
 ## License
 
-This repository does not declare a license.
+Original Vault code is licensed under [Apache-2.0](LICENSE); see the
+[licensing scope and deployment notice](LICENSING.md).
 
 Run `vault --help` for the complete command reference and examples. For commands
 that take a secret name (`set`, `isset`, `get`, and `rm`), `-h` and `--help`
