@@ -27,7 +27,11 @@ dist-ci: test-ci
 	docker run --rm --init --platform "$(PLATFORM)" -e CI -v "$(CURDIR):/vault" -w /vault "$(IMAGE)" sh -ec '\
 		make dist "TARGET=$$1"; \
 		make verify-dist "TARGET=$$1"; \
-		"target/$$1/dist/vault" --help' sh "$(RELEASE_TARGET)"
+		"target/$$1/dist/vault" --help; \
+		export VAULT_TEST_RELEASE_BINARY="$$PWD/target/$$1/dist/vault"; \
+		output=$$(cargo test --test terminal_cli unix_pty::named_lease_lifecycle_is_fully_headless -- --exact --nocapture 2>&1) || { echo "$$output"; exit 1; }; \
+		echo "$$output"; \
+		printf "%s\n" "$$output" | grep -F "test result: ok. 1 passed; 0 failed; 0 ignored;" >/dev/null || { echo "release PTY lifecycle did not execute" >&2; exit 1; }' sh "$(RELEASE_TARGET)"
 
 lint:
 	cargo clippy --all-targets --all-features -- --deny warnings
