@@ -7,7 +7,7 @@ Next: 11
 
 - **Area:** Needs owner · security · macOS Secure Enclave · release
 - **Where:** src/macos.rs, src/lease_cache.rs; [#74](https://github.com/laputa-systems/vault/issues/74)
-- **Problem:** The latest release and the binaries installed from it still cache a store-wide age identity, so one unlock authorizes unrelated secrets. Main has only named leases and is qualified on Linux amd64 and arm64 musl, but the Secure Enclave path needs a person at the Mac.
+- **Problem:** The latest release and the binaries installed from it still cache a store-wide age identity, so one unlock authorizes unrelated secrets. Main has only named leases and is qualified on Linux amd64 and arm64 musl, but the Secure Enclave path needs a person at the Mac. The owner deferred that check and the release on 2026-12-23, with no date set.
 - **Recommendation:** On native macOS arm64 with a disposable store, run the two ignored Secure Enclave tests, then unlock one name, confirm an unrelated name is refused without a prompt, lock it, and recover the store. Release from the qualified commit, install it, and close #74.
 - **Fix with:** none
 - **Effort:** S
