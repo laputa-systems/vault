@@ -10,7 +10,6 @@ use crate::cache::{LEASE_DURATION_FORMS, LeaseDuration, LeaseDurationError, MAX_
 use crate::store::MAX_SECRET_BYTES;
 
 #[cfg(target_os = "macos")]
-#[allow(dead_code)] // P0 draft: retire legacy test helpers after host qualification.
 mod macos;
 
 #[cfg(target_os = "macos")]
