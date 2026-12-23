@@ -1,6 +1,6 @@
 use age::secrecy::{ExposeSecret, SecretString};
 use crate::lease_cache;
-use crate::cache::{CacheExpiry, CacheState, LeaseDuration, UtcTime};
+use crate::cache::{LeaseDuration, UtcTime};
 use crate::secure_enclave::{
     Interaction, SecureEnclaveError, unwrap_identity, validate_sidecar, wrap_identity,
 };
@@ -17,20 +17,14 @@ use rustix::io::Errno;
 use std::ffi::{CString, OsString};
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::os::unix::process::CommandExt;
+use std::os::unix::fs::FileTypeExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use zeroize::{Zeroize, Zeroizing};
 use rustix::process::geteuid;
-
-unsafe extern "C" {
-    fn setsid() -> i32;
-}
 
 const STORE_NAME: &str = "vault";
 const SECRETS_NAME: &str = "secrets";
@@ -46,31 +40,16 @@ const MAX_NAME_BYTES: usize = 125;
 const MAX_SECURE_ENCLAVE_SIDECAR: usize = 1 << 20;
 const IDENTITY_BINDING_PREFIX: &[u8] = b"dev.joshuarli.vault\0age-x25519\0";
 
-pub(crate) const CACHE_DAEMON_ARG: &str = "__cache-daemon";
 const CACHE_SOCKET_NAME: &str = "cache.sock";
-const CACHE_PROTOCOL: &str = "v2";
-const UNKNOWN_REQUEST_REPLY: &[u8] = b"err unknown request";
-const IDENTITY_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const CACHE_LINE_MAX: usize = 2048;
 const CACHE_IO_TIMEOUT: Duration = Duration::from_secs(5);
-const CACHE_START_RETRIES: u32 = 50;
-const CACHE_START_RETRY_INTERVAL: Duration = Duration::from_millis(10);
-const CACHE_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const MAX_SOCKET_PATH: usize = 103;
-const DAEMON_SEED_MAX: u64 = 2049;
-
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) enum RecoveryPrompt {
     Create,
     Confirm,
     Unlock,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CacheClearResult {
-    Cleared,
-    AlreadyClear,
 }
 
 impl RecoveryPrompt {
@@ -358,71 +337,19 @@ pub(crate) fn named_status(names: &[&str]) -> Result<Vec<(String, UtcTime)>, Str
     lease_cache::status(&lease_cache::socket(&home), names)
 }
 
-pub(crate) fn clear_identity_cache() -> Result<CacheClearResult, String> {
-    let data_home = data_home()?;
-    let Some(socket) = cache_socket_path(&data_home) else {
-        return Ok(CacheClearResult::AlreadyClear);
-    };
-    clear_identity_cache_at(&socket)
-}
-
-pub(crate) fn unlock_for(lease: LeaseDuration) -> Result<UtcTime, String> {
-    let data_home = data_home()?;
-    let socket = required_cache_socket_path(&data_home)?;
-    let data = open_data_home(&data_home, false)?
-        .ok_or_else(|| "vault: Secure Enclave store is not initialized".to_owned())?;
-    let lock = open_lock_file(&data)?;
-    flock(&lock, FlockOperation::LockShared)
-        .map_err(|source| io_error("lock macOS store", source))?;
-    let store = open_store(&data)?
-        .ok_or_else(|| "vault: Secure Enclave store is not initialized".to_owned())?;
-    let recipient = read_recipient(&store.root)?;
-    let identity = match fetch_cached_identity(&socket, &recipient)? {
-        Some(identity) => identity,
-        None => unwrap_store_identity(&read_secure_enclave_sidecar(&store.root)?, &recipient)?,
-    };
-    validate_identity_recipient(&identity, &recipient)?;
-    lease_cached_identity(&socket, &recipient, &identity, lease)
-}
-
-pub(crate) fn identity_cache_state() -> Result<CacheState, String> {
-    let data_home = data_home()?;
-    let Some(socket) = cache_socket_path(&data_home) else {
-        return Ok(CacheState::Locked);
-    };
-    let Some(data) = open_data_home(&data_home, false)? else {
-        return Ok(CacheState::Locked);
-    };
-    let Some(store) = open_store(&data)? else {
-        return Ok(CacheState::Locked);
-    };
-    let recipient = read_recipient(&store.root)?;
-    query_cache_state(&socket, &recipient)
-}
-
-fn clear_identity_cache_at(socket: &Path) -> Result<CacheClearResult, String> {
+fn clear_identity_cache_at(socket: &Path) -> Result<(), String> {
     let Some(mut stream) = connect_cache(socket)? else {
-        return Ok(CacheClearResult::AlreadyClear);
+        return Ok(());
     };
     set_cache_timeouts(&stream)?;
     stream
         .write_all(b"lock\n")
         .map_err(|source| io_error("write identity cache request", source))?;
-    let reply = read_cache_line(&mut stream)?;
-    if reply.as_slice() == b"ok" {
-        Ok(CacheClearResult::Cleared)
+    if read_cache_line(&mut stream)? == b"ok" {
+        Ok(())
     } else {
         Err("vault: identity cache returned an invalid reply".to_owned())
     }
-}
-
-pub(crate) fn run_cache_daemon() -> Result<(), String> {
-    let data_home = data_home()?;
-    let socket = required_cache_socket_path(&data_home)?;
-    let (recipient_text, identity_text) = read_daemon_seed()?;
-    let recipient = parse_recipient(recipient_text.as_bytes())?;
-    let identity = parse_cached_identity(identity_text.as_str(), &recipient)?;
-    serve_cache(&socket, recipient.to_string(), identity, IDENTITY_CACHE_TTL)
 }
 
 fn cache_socket_path(data_home: &Path) -> Option<PathBuf> {
@@ -431,223 +358,6 @@ fn cache_socket_path(data_home: &Path) -> Option<PathBuf> {
         return None;
     }
     Some(socket)
-}
-
-fn required_cache_socket_path(data_home: &Path) -> Result<PathBuf, String> {
-    cache_socket_path(data_home)
-        .ok_or_else(|| "vault: identity cache path exceeds the maximum socket path length".to_owned())
-}
-
-fn try_cached_identity(
-    socket: Option<&Path>,
-    recipient: &age::x25519::Recipient,
-    cache_warning: &mut impl FnMut(&str) -> std::io::Result<()>,
-) -> Option<age::x25519::Identity> {
-    let socket = socket?;
-    match fetch_cached_identity(socket, recipient) {
-        Ok(identity) => identity,
-        Err(error) => {
-            report_cache_warning(cache_warning, error);
-            None
-        }
-    }
-}
-
-fn cache_unlocked_identity(
-    socket: &Path,
-    recipient: &age::x25519::Recipient,
-    identity: &age::x25519::Identity,
-    cache_warning: &mut impl FnMut(&str) -> std::io::Result<()>,
-) {
-    if let Err(error) = store_cached_identity(socket, recipient, identity) {
-        report_cache_warning(cache_warning, error);
-    }
-}
-
-fn report_cache_warning(
-    cache_warning: &mut impl FnMut(&str) -> std::io::Result<()>,
-    detail: impl std::fmt::Display,
-) {
-    let _ = cache_warning(&format!("macOS identity cache unavailable: {detail}"));
-}
-
-fn fetch_cached_identity(
-    socket: &Path,
-    recipient: &age::x25519::Recipient,
-) -> Result<Option<age::x25519::Identity>, String> {
-    let request = format!("{CACHE_PROTOCOL} get {recipient}\n");
-    let CacheExchange::Reply(reply) = exchange_cache_request(socket, request.as_bytes())? else {
-        return Ok(None);
-    };
-    if reply.as_slice() == b"miss" {
-        return Ok(None);
-    }
-    if let Some(text) = reply.strip_prefix(b"ok ") {
-        let text = std::str::from_utf8(text)
-            .map_err(|_| "vault: identity cache returned an invalid reply".to_owned())?;
-        return parse_cached_identity(text, recipient).map(Some);
-    }
-    Err(cache_reply_error(&reply))
-}
-
-fn query_cache_state(
-    socket: &Path,
-    recipient: &age::x25519::Recipient,
-) -> Result<CacheState, String> {
-    let request = format!("{CACHE_PROTOCOL} status {recipient}\n");
-    let CacheExchange::Reply(reply) = exchange_cache_request(socket, request.as_bytes())? else {
-        return Ok(CacheState::Locked);
-    };
-    if reply.as_slice() == b"miss" {
-        return Ok(CacheState::Locked);
-    }
-    if let Some(expires_at) = reply.strip_prefix(b"idle ").and_then(parse_utc_time) {
-        return Ok(CacheState::Unlocked(CacheExpiry::Idle { expires_at }));
-    }
-    if let Some(deadline) = reply.strip_prefix(b"lease ").and_then(parse_utc_time) {
-        return Ok(CacheState::Unlocked(CacheExpiry::Lease { deadline }));
-    }
-    Err(cache_reply_error(&reply))
-}
-
-fn cache_reply_error(reply: &[u8]) -> String {
-    match reply.strip_prefix(b"err ") {
-        Some(detail) => format!(
-            "vault: identity cache request failed: {}",
-            String::from_utf8_lossy(detail)
-        ),
-        None => "vault: identity cache returned an invalid reply".to_owned(),
-    }
-}
-
-fn parse_utc_time(digits: &[u8]) -> Option<UtcTime> {
-    parse_decimal(digits).map(UtcTime::from_unix_seconds)
-}
-
-fn parse_decimal(digits: &[u8]) -> Option<u64> {
-    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    std::str::from_utf8(digits).ok()?.parse().ok()
-}
-
-enum CacheExchange {
-    NoDaemon,
-    Reply(Zeroizing<Vec<u8>>),
-}
-
-fn exchange_cache_request(socket: &Path, request: &[u8]) -> Result<CacheExchange, String> {
-    let Some(mut stream) = connect_cache(socket)? else {
-        return Ok(CacheExchange::NoDaemon);
-    };
-    set_cache_timeouts(&stream)?;
-    match stream.write_all(request) {
-        Err(source) if matches!(source.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset) => {
-            return Ok(CacheExchange::NoDaemon);
-        }
-        result => result.map_err(|source| io_error("write identity cache request", source))?,
-    }
-    let Some(reply) = read_cache_reply(&mut stream)? else {
-        return Ok(CacheExchange::NoDaemon);
-    };
-    if reply.as_slice() != UNKNOWN_REQUEST_REPLY {
-        return Ok(CacheExchange::Reply(reply));
-    }
-    drop(stream);
-    clear_identity_cache_at(socket).map_err(|error| {
-        format!("{error} (stopping an identity cache daemon that does not speak protocol {CACHE_PROTOCOL})")
-    })?;
-    Ok(CacheExchange::NoDaemon)
-}
-
-enum PutOutcome {
-    Stored,
-    NoDaemon,
-}
-
-fn store_cached_identity(
-    socket: &Path,
-    recipient: &age::x25519::Recipient,
-    identity: &age::x25519::Identity,
-) -> Result<(), String> {
-    request_with_cache_daemon(recipient, identity, || {
-        Ok(match put_cached_identity(socket, recipient, identity)? {
-            PutOutcome::Stored => Some(()),
-            PutOutcome::NoDaemon => None,
-        })
-    })
-}
-
-fn lease_cached_identity(
-    socket: &Path,
-    recipient: &age::x25519::Recipient,
-    identity: &age::x25519::Identity,
-    lease: LeaseDuration,
-) -> Result<UtcTime, String> {
-    request_with_cache_daemon(recipient, identity, || {
-        request_lease(socket, recipient, identity, lease)
-    })
-}
-
-fn request_with_cache_daemon<T>(
-    recipient: &age::x25519::Recipient,
-    identity: &age::x25519::Identity,
-    mut request: impl FnMut() -> Result<Option<T>, String>,
-) -> Result<T, String> {
-    if let Some(value) = request()? {
-        return Ok(value);
-    }
-    spawn_cache_daemon(recipient, identity)?;
-    for _ in 0..CACHE_START_RETRIES {
-        if let Some(value) = request()? {
-            return Ok(value);
-        }
-        std::thread::sleep(CACHE_START_RETRY_INTERVAL);
-    }
-    Err("vault: identity cache daemon did not start".to_owned())
-}
-
-fn put_cached_identity(
-    socket: &Path,
-    recipient: &age::x25519::Recipient,
-    identity: &age::x25519::Identity,
-) -> Result<PutOutcome, String> {
-    let secret = identity.to_string();
-    let request = Zeroizing::new(format!(
-        "{CACHE_PROTOCOL} put {recipient} {}\n",
-        secret.expose_secret()
-    ));
-    let CacheExchange::Reply(reply) = exchange_cache_request(socket, request.as_bytes())? else {
-        return Ok(PutOutcome::NoDaemon);
-    };
-    if reply.as_slice() == b"ok" {
-        Ok(PutOutcome::Stored)
-    } else if reply.strip_prefix(b"err ").is_some() {
-        Err("vault: identity cache refused the unlocked identity".to_owned())
-    } else {
-        Err("vault: identity cache returned an invalid reply".to_owned())
-    }
-}
-
-fn request_lease(
-    socket: &Path,
-    recipient: &age::x25519::Recipient,
-    identity: &age::x25519::Identity,
-    lease: LeaseDuration,
-) -> Result<Option<UtcTime>, String> {
-    let secret = identity.to_string();
-    let request = Zeroizing::new(format!(
-        "{CACHE_PROTOCOL} lease {} {recipient} {}\n",
-        lease.as_secs(),
-        secret.expose_secret()
-    ));
-    let CacheExchange::Reply(reply) = exchange_cache_request(socket, request.as_bytes())? else {
-        return Ok(None);
-    };
-    match reply.strip_prefix(b"ok ").and_then(parse_utc_time) {
-        Some(deadline) => Ok(Some(deadline)),
-        None => Err(cache_reply_error(&reply)),
-    }
 }
 
 fn connect_cache(socket: &Path) -> Result<Option<UnixStream>, String> {
@@ -671,47 +381,20 @@ fn set_cache_timeouts(stream: &UnixStream) -> Result<(), String> {
         .map_err(|source| io_error("configure identity cache timeout", source))
 }
 
-fn read_cache_line(stream: &mut UnixStream) -> Result<Zeroizing<Vec<u8>>, String> {
-    read_cache_reply(stream)?
-        .ok_or_else(|| "vault: identity cache connection closed early".to_owned())
-}
-
-fn read_cache_reply(stream: &mut UnixStream) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
-    let mut line = Zeroizing::new(Vec::new());
+fn read_cache_line(stream: &mut UnixStream) -> Result<Vec<u8>, String> {
+    let mut line = Vec::new();
     let mut byte = [0u8; 1];
     loop {
         if line.len() > CACHE_LINE_MAX {
             return Err("vault: identity cache line exceeds the maximum size".to_owned());
         }
         match stream.read(&mut byte) {
-            Ok(0) if line.is_empty() => return Ok(None),
             Ok(0) => return Err("vault: identity cache connection closed early".to_owned()),
-            Ok(_) => {
-                line.push(byte[0]);
-                if byte[0] == b'\n' {
-                    line.pop();
-                    return Ok(Some(line));
-                }
-            }
-            Err(source) if line.is_empty() && source.kind() == std::io::ErrorKind::ConnectionReset => {
-                return Ok(None);
-            }
+            Ok(_) if byte[0] == b'\n' => return Ok(line),
+            Ok(_) => line.push(byte[0]),
             Err(source) => return Err(io_error("read identity cache reply", source)),
         }
     }
-}
-
-fn parse_cached_identity(
-    text: &str,
-    recipient: &age::x25519::Recipient,
-) -> Result<age::x25519::Identity, String> {
-    let identity = age::x25519::Identity::from_str(text)
-        .map_err(|_| "vault: cached identity is not a valid age X25519 identity".to_owned())?;
-    validate_identity_recipient(&identity, recipient)?;
-    if identity.to_string().expose_secret() != text {
-        return Err("vault: cached identity is not in canonical form".to_owned());
-    }
-    Ok(identity)
 }
 
 fn remove_stale_socket(socket: &Path) {
@@ -721,331 +404,6 @@ fn remove_stale_socket(socket: &Path) {
     {
         let _ = std::fs::remove_file(socket);
     }
-}
-
-fn spawn_cache_daemon(
-    recipient: &age::x25519::Recipient,
-    identity: &age::x25519::Identity,
-) -> Result<(), String> {
-    let executable =
-        std::env::current_exe().map_err(|source| io_error("locate vault executable", source))?;
-    let mut command = Command::new(executable);
-    command.arg(CACHE_DAEMON_ARG);
-    command.stdin(Stdio::piped());
-    command.stdout(Stdio::null());
-    command.stderr(Stdio::null());
-    // SAFETY: setsid takes no pointer arguments and only detaches the child into its own session.
-    unsafe {
-        command.pre_exec(|| {
-            if setsid() == -1 {
-                Err(std::io::Error::last_os_error())
-            } else {
-                Ok(())
-            }
-        });
-    }
-    let mut child = command
-        .spawn()
-        .map_err(|source| io_error("spawn identity cache daemon", source))?;
-    let secret = identity.to_string();
-    let seed = Zeroizing::new(format!("{recipient}\n{}\n", secret.expose_secret()));
-    if let Some(mut stdin) = child.stdin.take() {
-        let result = stdin
-            .write_all(seed.as_bytes())
-            .and_then(|()| stdin.flush());
-        drop(stdin);
-        result.map_err(|source| io_error("seed identity cache daemon", source))?;
-    }
-    Ok(())
-}
-
-fn read_daemon_seed() -> Result<(String, Zeroizing<String>), String> {
-    let mut raw = Zeroizing::new(Vec::new());
-    std::io::stdin()
-        .lock()
-        .take(DAEMON_SEED_MAX)
-        .read_to_end(&mut raw)
-        .map_err(|source| io_error("read identity cache seed", source))?;
-    if raw.len() as u64 >= DAEMON_SEED_MAX {
-        return Err("vault: identity cache seed exceeds the maximum size".to_owned());
-    }
-    let mut parts = raw.split(|byte| *byte == b'\n');
-    match (parts.next(), parts.next(), parts.next(), parts.next()) {
-        (Some(recipient), Some(identity), Some([]), None) => {
-            let recipient = seed_line(recipient)?;
-            let identity = seed_line(identity)?;
-            if recipient.is_empty() || identity.is_empty() {
-                return Err("vault: identity cache seed is missing the recipient or identity".to_owned());
-            }
-            Ok((recipient, Zeroizing::new(identity)))
-        }
-        _ => Err("vault: identity cache seed has an invalid format".to_owned()),
-    }
-}
-
-fn seed_line(line: &[u8]) -> Result<String, String> {
-    String::from_utf8(line.to_vec()).map_err(|error| {
-        let mut bytes = error.into_bytes();
-        bytes.zeroize();
-        "vault: identity cache seed is not valid UTF-8".to_owned()
-    })
-}
-
-enum CacheListener {
-    Bound(UnixListener),
-    Forwarded,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CachePolicy {
-    Idle { last_use: Instant },
-    Lease { deadline: UtcTime },
-}
-
-impl CachePolicy {
-    fn expired(self, idle_ttl: Duration, now: Instant, wall: Option<UtcTime>) -> bool {
-        match self {
-            Self::Idle { last_use } => now.saturating_duration_since(last_use) >= idle_ttl,
-            Self::Lease { deadline } => wall.is_none_or(|wall| wall >= deadline),
-        }
-    }
-
-    fn after_use(self, now: Instant) -> Self {
-        match self {
-            Self::Idle { .. } => Self::Idle { last_use: now },
-            Self::Lease { .. } => self,
-        }
-    }
-
-    fn expiry(self, idle_ttl: Duration, now: Instant, wall: UtcTime) -> CacheExpiry {
-        match self {
-            Self::Idle { last_use } => CacheExpiry::Idle {
-                expires_at: wall.plus(idle_ttl.saturating_sub(now.saturating_duration_since(last_use))),
-            },
-            Self::Lease { deadline } => CacheExpiry::Lease { deadline },
-        }
-    }
-}
-
-struct CacheEntry {
-    recipient: String,
-    identity: age::x25519::Identity,
-    policy: CachePolicy,
-}
-
-fn serve_cache(
-    socket: &Path,
-    recipient: String,
-    identity: age::x25519::Identity,
-    ttl: Duration,
-) -> Result<(), String> {
-    let listener = match bind_cache_listener(socket, &recipient, &identity)? {
-        CacheListener::Bound(listener) => listener,
-        CacheListener::Forwarded => return Ok(()),
-    };
-    listener
-        .set_nonblocking(true)
-        .map_err(|source| io_error("configure identity cache listener", source))?;
-    let mut entry = CacheEntry {
-        recipient,
-        identity,
-        policy: CachePolicy::Idle { last_use: Instant::now() },
-    };
-    loop {
-        if entry.policy.expired(ttl, Instant::now(), UtcTime::now()) {
-            remove_stale_socket(socket);
-            return Ok(());
-        }
-        match listener.accept() {
-            Ok((mut stream, _)) => {
-                if stream.set_nonblocking(false).is_ok()
-                    && let CacheAction::Shutdown = handle_cache_request(socket, &mut stream, &mut entry, ttl)
-                {
-                    remove_stale_socket(socket);
-                    return Ok(());
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(CACHE_POLL_INTERVAL);
-            }
-            Err(error) => {
-                remove_stale_socket(socket);
-                return Err(io_error("accept identity cache connection", error));
-            }
-        }
-    }
-}
-
-fn bind_cache_listener(
-    socket: &Path,
-    recipient: &str,
-    identity: &age::x25519::Identity,
-) -> Result<CacheListener, String> {
-    match UnixListener::bind(socket) {
-        Ok(listener) => {
-            set_socket_permissions(socket)?;
-            Ok(CacheListener::Bound(listener))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-            if forward_to_running_daemon(socket, recipient, identity)? {
-                return Ok(CacheListener::Forwarded);
-            }
-            remove_stale_socket(socket);
-            let listener =
-                UnixListener::bind(socket).map_err(|source| io_error("bind identity cache socket", source))?;
-            set_socket_permissions(socket)?;
-            Ok(CacheListener::Bound(listener))
-        }
-        Err(error) => Err(io_error("bind identity cache socket", error)),
-    }
-}
-
-fn set_socket_permissions(socket: &Path) -> Result<(), String> {
-    if let Err(source) = std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600)) {
-        remove_stale_socket(socket);
-        return Err(io_error("restrict identity cache socket permissions", source));
-    }
-    Ok(())
-}
-
-fn forward_to_running_daemon(
-    socket: &Path,
-    recipient: &str,
-    identity: &age::x25519::Identity,
-) -> Result<bool, String> {
-    let parsed = age::x25519::Recipient::from_str(recipient)
-        .map_err(|_| "vault: cached recipient is not a valid age X25519 recipient".to_owned())?;
-    if parsed.to_string() != recipient {
-        return Err("vault: cached recipient is not in canonical form".to_owned());
-    }
-    Ok(matches!(put_cached_identity(socket, &parsed, identity)?, PutOutcome::Stored))
-}
-
-enum CacheAction {
-    Continue,
-    Shutdown,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum CacheRequest<'a> {
-    Lock,
-    Get { recipient: &'a [u8] },
-    Put { recipient: &'a [u8], identity: &'a [u8] },
-    Lease { seconds: &'a [u8], recipient: &'a [u8], identity: &'a [u8] },
-    Status { recipient: &'a [u8] },
-    Malformed,
-    Unknown,
-}
-
-fn parse_cache_request(line: &[u8]) -> CacheRequest<'_> {
-    if line == b"lock" {
-        return CacheRequest::Lock;
-    }
-    let Some(request) = line
-        .strip_prefix(CACHE_PROTOCOL.as_bytes())
-        .and_then(|rest| rest.strip_prefix(b" "))
-    else {
-        return CacheRequest::Unknown;
-    };
-    let fields: Vec<&[u8]> = request.split(|byte| *byte == b' ').collect();
-    match fields.as_slice() {
-        [b"get", recipient] => CacheRequest::Get { recipient },
-        [b"put", recipient, identity] => CacheRequest::Put { recipient, identity },
-        [b"lease", seconds, recipient, identity] => CacheRequest::Lease { seconds, recipient, identity },
-        [b"status", recipient] => CacheRequest::Status { recipient },
-        _ => CacheRequest::Malformed,
-    }
-}
-
-fn handle_cache_request(
-    socket: &Path,
-    stream: &mut UnixStream,
-    entry: &mut CacheEntry,
-    idle_ttl: Duration,
-) -> CacheAction {
-    if set_cache_timeouts(stream).is_err() {
-        return CacheAction::Continue;
-    }
-    let Ok(line) = read_cache_line(stream) else {
-        return CacheAction::Continue;
-    };
-    let reply: Zeroizing<Vec<u8>> = match parse_cache_request(&line) {
-        CacheRequest::Lock => {
-            remove_stale_socket(socket);
-            let _ = stream.write_all(b"ok\n");
-            return CacheAction::Shutdown;
-        }
-        CacheRequest::Get { recipient } if recipient == entry.recipient.as_bytes() => {
-            let secret = entry.identity.to_string();
-            let reply = Zeroizing::new(format!("ok {}\n", secret.expose_secret()));
-            if stream.write_all(reply.as_bytes()).is_ok() {
-                entry.policy = entry.policy.after_use(Instant::now());
-            }
-            return CacheAction::Continue;
-        }
-        CacheRequest::Get { .. } => Zeroizing::new(b"miss\n".to_vec()),
-        CacheRequest::Status { recipient } if recipient != entry.recipient.as_bytes() => {
-            Zeroizing::new(b"miss\n".to_vec())
-        }
-        CacheRequest::Status { .. } => match UtcTime::now() {
-            Some(wall) => Zeroizing::new(
-                match entry.policy.expiry(idle_ttl, Instant::now(), wall) {
-                    CacheExpiry::Idle { expires_at } => format!("idle {}\n", expires_at.unix_seconds()),
-                    CacheExpiry::Lease { deadline } => format!("lease {}\n", deadline.unix_seconds()),
-                }
-                .into_bytes(),
-            ),
-            None => Zeroizing::new(b"err clock unavailable\n".to_vec()),
-        },
-        CacheRequest::Put { recipient, identity } => match parse_cache_entry(recipient, identity) {
-            Ok((recipient, identity)) => {
-                entry.recipient = recipient;
-                entry.identity = identity;
-                entry.policy = entry.policy.after_use(Instant::now());
-                Zeroizing::new(b"ok\n".to_vec())
-            }
-            Err(_) => Zeroizing::new(b"err invalid identity\n".to_vec()),
-        },
-        CacheRequest::Lease { seconds, recipient, identity } => {
-            match (parse_lease_seconds(seconds), parse_cache_entry(recipient, identity), UtcTime::now()) {
-                (None, _, _) => Zeroizing::new(b"err invalid lease\n".to_vec()),
-                (_, Err(_), _) => Zeroizing::new(b"err invalid identity\n".to_vec()),
-                (_, _, None) => Zeroizing::new(b"err clock unavailable\n".to_vec()),
-                (Some(lease), Ok((recipient, identity)), Some(now)) => {
-                    let deadline = now.lease_deadline(lease);
-                    entry.recipient = recipient;
-                    entry.identity = identity;
-                    entry.policy = CachePolicy::Lease { deadline };
-                    Zeroizing::new(format!("ok {}\n", deadline.unix_seconds()).into_bytes())
-                }
-            }
-        }
-        CacheRequest::Malformed => Zeroizing::new(b"err invalid request\n".to_vec()),
-        CacheRequest::Unknown => {
-            let mut reply = UNKNOWN_REQUEST_REPLY.to_vec();
-            reply.push(b'\n');
-            Zeroizing::new(reply)
-        }
-    };
-    let _ = stream.write_all(&reply);
-    CacheAction::Continue
-}
-
-fn parse_lease_seconds(seconds: &[u8]) -> Option<LeaseDuration> {
-    parse_decimal(seconds).and_then(|seconds| LeaseDuration::from_secs(seconds).ok())
-}
-
-fn parse_cache_entry(
-    recipient: &[u8],
-    identity: &[u8],
-) -> Result<(String, age::x25519::Identity), String> {
-    let recipient_text = std::str::from_utf8(recipient)
-        .map_err(|_| "vault: cached recipient is not valid UTF-8".to_owned())?;
-    let identity_text = std::str::from_utf8(identity)
-        .map_err(|_| "vault: cached identity is not valid UTF-8".to_owned())?;
-    let recipient = parse_recipient(format!("{recipient_text}\n").as_bytes())?;
-    let identity = parse_cached_identity(identity_text, &recipient)?;
-    Ok((recipient.to_string(), identity))
 }
 
 fn initialize_store(
@@ -1652,19 +1010,14 @@ mod tests {
         create_staging_directory, data_home_from, decode_secret_filename, initialize_store,
         open_data_home, open_store, read_age_values, recover_at,
         secret_filename, set_secret_at, validate_store_name,
-        PRIVATE_DIRECTORY_MODE, validate_recovery_identity, CacheClearResult,
-        cache_socket_path, clear_identity_cache_at, fetch_cached_identity,
-        serve_cache, store_cached_identity, CachePolicy, CacheRequest, PutOutcome,
-        UNKNOWN_REQUEST_REPLY, parse_cache_request, put_cached_identity, query_cache_state,
-        read_cache_line, request_lease,
+        PRIVATE_DIRECTORY_MODE, validate_recovery_identity,
+        cache_socket_path, clear_identity_cache_at, read_cache_line, retire_legacy,
     };
-    use crate::cache::{CacheExpiry, CacheState, LeaseDuration, UtcTime};
     use age::secrecy::{ExposeSecret, SecretString};
     use std::ffi::OsString;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
-    use std::str::FromStr;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(0);
@@ -2309,29 +1662,18 @@ mod tests {
         fs::write(store.join("identity.age"), encrypted_identity).unwrap();
         fs::write(store.join(SECURE_ENCLAVE_NAME), sidecar).unwrap();
 
-        let recipient_text = recipient.to_string();
-        let connect = socket.clone();
-        let cache = std::thread::spawn(move || {
-            serve_cache(
-                &connect,
-                recipient_text,
-                identity,
-                std::time::Duration::from_secs(30),
-            )
-            .unwrap();
-        });
-        wait_for_daemon(&socket);
-        assert!(fetch_cached_identity(&socket, &recipient).unwrap().is_some());
-
+        let daemon = serve_legacy_cache(&socket);
         let write = set_secret_at(test_dir.path(), "TOKEN", b"from-cache", |_| {
             panic!("an existing store must not prompt for a new recovery passphrase")
         });
-        let cleanup = clear_identity_cache_at(&socket);
-        cache.join().unwrap();
+        let cleanup = retire_legacy(test_dir.path());
+        let requests = daemon.join().unwrap();
 
         let error = write.unwrap_err();
         assert!(error.starts_with("vault: Secure Enclave sidecar is corrupt:"), "{error}");
-        assert!(matches!(cleanup.unwrap(), CacheClearResult::AlreadyClear));
+        cleanup.unwrap();
+        assert_eq!(requests, b"lock");
+        assert!(!socket.exists());
         assert!(!secrets.join(secret_filename("TOKEN").unwrap()).exists());
     }
 
@@ -2367,75 +1709,23 @@ mod tests {
         assert_eq!(fs::read(store.join("recipient")).unwrap(), recipient_text.as_bytes());
     }
 
-    fn wait_for_daemon(socket: &std::path::Path) {
-        for _ in 0..200 {
-            if std::os::unix::net::UnixStream::connect(socket).is_ok() {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        panic!("identity cache daemon did not bind {}", socket.display());
-    }
-
-    #[test]
-    fn identity_cache_serves_matching_recipients_until_lock() {
-        let test_dir = TestDir::new();
-        let socket = test_dir.path().join("cache.sock");
-        let identity = age::x25519::Identity::generate();
-        let recipient = identity.to_public();
-        let recipient_text = recipient.to_string();
-        let connect = socket.clone();
+    fn serve_legacy_cache(socket: &std::path::Path) -> std::thread::JoinHandle<Vec<u8>> {
+        use std::io::Write;
+        let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        let socket = socket.to_path_buf();
         std::thread::spawn(move || {
-            serve_cache(&connect, recipient_text, identity, std::time::Duration::from_secs(10)).unwrap();
-        });
-        wait_for_daemon(&socket);
-
-        let hit = fetch_cached_identity(&socket, &recipient).unwrap();
-        assert!(hit.is_some());
-
-        let other = age::x25519::Identity::generate().to_public();
-        assert!(fetch_cached_identity(&socket, &other).unwrap().is_none());
-
-        let replacement = age::x25519::Identity::generate();
-        let replacement_recipient = replacement.to_public();
-        store_cached_identity(&socket, &replacement_recipient, &replacement).unwrap();
-        assert!(fetch_cached_identity(&socket, &recipient).unwrap().is_none());
-        let hit = fetch_cached_identity(&socket, &replacement_recipient).unwrap().unwrap();
-        assert_eq!(hit.to_public().to_string(), replacement_recipient.to_string());
-
-        assert!(matches!(
-            clear_identity_cache_at(&socket).unwrap(),
-            CacheClearResult::Cleared
-        ));
-        assert!(!socket.exists());
-        assert!(matches!(
-            clear_identity_cache_at(&socket).unwrap(),
-            CacheClearResult::AlreadyClear
-        ));
-    }
-
-    #[test]
-    fn identity_cache_expires_after_inactivity() {
-        let test_dir = TestDir::new();
-        let socket = test_dir.path().join("cache.sock");
-        let identity = age::x25519::Identity::generate();
-        let recipient = identity.to_public();
-        // Allow the first request to be scheduled on a shared runner before expiry.
-        // The exact idle cutoff is covered separately with explicit timestamps.
-        let daemon = serve_test_cache(&socket, &identity, std::time::Duration::from_secs(2));
-        assert!(fetch_cached_identity(&socket, &recipient).unwrap().is_some());
-
-        wait_until_socket_is_removed(&socket, std::time::Duration::from_secs(10));
-        daemon.finish();
-        assert!(!socket.exists());
-        assert!(fetch_cached_identity(&socket, &recipient).unwrap().is_none());
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_cache_line(&mut stream).unwrap();
+            fs::remove_file(socket).unwrap();
+            stream.write_all(b"ok\n").unwrap();
+            request
+        })
     }
 
     #[test]
     fn stale_cache_socket_is_removed_without_prompting() {
         let test_dir = TestDir::new();
         let socket = test_dir.path().join("cache.sock");
-        let recipient = age::x25519::Identity::generate().to_public();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .arg("--exact")
             .arg("macos::tests::create_stale_cache_socket")
@@ -2444,12 +1734,9 @@ mod tests {
             .unwrap();
         assert!(status.success());
         assert!(socket.exists());
-        assert!(fetch_cached_identity(&socket, &recipient).unwrap().is_none());
+        clear_identity_cache_at(&socket).unwrap();
         assert!(!socket.exists());
-        assert!(matches!(
-            clear_identity_cache_at(&socket).unwrap(),
-            CacheClearResult::AlreadyClear
-        ));
+        clear_identity_cache_at(&socket).unwrap();
     }
 
     #[test]
@@ -2457,298 +1744,6 @@ mod tests {
         if let Some(socket) = std::env::var_os("VAULT_TEST_STALE_CACHE_SOCKET") {
             let _listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
         }
-    }
-
-    struct TestCacheDaemon<T> {
-        socket: PathBuf,
-        thread: Option<std::thread::JoinHandle<T>>,
-    }
-
-    impl<T> TestCacheDaemon<T> {
-        fn finish(mut self) -> T {
-            self.thread.take().unwrap().join().unwrap()
-        }
-    }
-
-    impl<T> Drop for TestCacheDaemon<T> {
-        fn drop(&mut self) {
-            let Some(thread) = self.thread.take() else {
-                return;
-            };
-            let _ = clear_identity_cache_at(&self.socket);
-            let joined = thread.join();
-            if !std::thread::panicking() {
-                assert!(joined.is_ok(), "test identity cache daemon at {} panicked", self.socket.display());
-            }
-        }
-    }
-
-    fn serve_test_cache(
-        socket: &std::path::Path,
-        identity: &age::x25519::Identity,
-        ttl: std::time::Duration,
-    ) -> TestCacheDaemon<()> {
-        let connect = socket.to_path_buf();
-        let recipient_text = identity.to_public().to_string();
-        let identity = age::x25519::Identity::from_str(identity.to_string().expose_secret()).unwrap();
-        let thread = std::thread::spawn(move || {
-            serve_cache(&connect, recipient_text, identity, ttl).unwrap();
-        });
-        let daemon = TestCacheDaemon { socket: socket.to_path_buf(), thread: Some(thread) };
-        wait_for_daemon(socket);
-        daemon
-    }
-
-    fn wait_until_socket_is_removed(socket: &std::path::Path, limit: std::time::Duration) {
-        let started = std::time::Instant::now();
-        while socket.exists() {
-            assert!(started.elapsed() < limit, "identity cache daemon kept {} past {limit:?}", socket.display());
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-    }
-
-    #[test]
-    fn cache_policy_expiry_follows_the_idle_ttl_or_the_lease_deadline() {
-        use std::time::{Duration, Instant};
-        let ttl = Duration::from_secs(15 * 60);
-        let start = Instant::now();
-        let wall = UtcTime::from_unix_seconds(1_797_271_200);
-
-        let idle = CachePolicy::Idle { last_use: start };
-        assert!(!idle.expired(ttl, start + ttl - Duration::from_millis(1), Some(wall)));
-        assert!(idle.expired(ttl, start + ttl, Some(wall)));
-        assert!(!idle.after_use(start + ttl - Duration::from_millis(1)).expired(ttl, start + ttl, Some(wall)));
-        assert_eq!(
-            idle.expiry(ttl, start + Duration::from_secs(5 * 60), wall),
-            CacheExpiry::Idle { expires_at: wall.plus(Duration::from_secs(10 * 60)) }
-        );
-
-        let deadline = wall.lease_deadline(LeaseDuration::parse("8h").unwrap());
-        let lease = CachePolicy::Lease { deadline };
-        let long_after_idle_ttl = start + Duration::from_secs(8 * 60 * 60);
-        let before_deadline = UtcTime::from_unix_seconds(deadline.unix_seconds() - 1);
-        assert!(!lease.expired(ttl, long_after_idle_ttl, Some(before_deadline)));
-        assert!(lease.expired(ttl, start, Some(deadline)));
-        assert!(lease.expired(ttl, start, None), "an unreadable clock must end a lease");
-        assert_eq!(lease.after_use(long_after_idle_ttl), lease);
-        assert_eq!(lease.expiry(ttl, long_after_idle_ttl, wall), CacheExpiry::Lease { deadline });
-    }
-
-    #[test]
-    fn cache_requests_parse_only_the_versioned_protocol_and_lock() {
-        assert_eq!(parse_cache_request(b"lock"), CacheRequest::Lock);
-        assert_eq!(parse_cache_request(b"v2 get age1r"), CacheRequest::Get { recipient: b"age1r" });
-        assert_eq!(
-            parse_cache_request(b"v2 put age1r AGE-SECRET"),
-            CacheRequest::Put { recipient: b"age1r", identity: b"AGE-SECRET" }
-        );
-        assert_eq!(
-            parse_cache_request(b"v2 lease 3600 age1r AGE-SECRET"),
-            CacheRequest::Lease { seconds: b"3600", recipient: b"age1r", identity: b"AGE-SECRET" }
-        );
-        assert_eq!(parse_cache_request(b"v2 status age1r"), CacheRequest::Status { recipient: b"age1r" });
-        for line in [b"get age1r".as_slice(), b"put age1r AGE-SECRET", b"v3 get age1r", b"v2get age1r", b"", b"LOCK", b"lock now"] {
-            assert_eq!(parse_cache_request(line), CacheRequest::Unknown, "{:?}", String::from_utf8_lossy(line));
-        }
-        for line in [b"v2 get".as_slice(), b"v2 get a b", b"v2 lease 60 age1r", b"v2 status", b"v2 ", b"v2 unlock age1r"] {
-            assert_eq!(parse_cache_request(line), CacheRequest::Malformed, "{:?}", String::from_utf8_lossy(line));
-        }
-    }
-
-    #[test]
-    fn cache_daemon_rejects_out_of_range_leases_and_mismatched_identities_without_changing_its_policy() {
-        use std::io::Write;
-        let test_dir = TestDir::new();
-        let socket = test_dir.path().join("cache.sock");
-        let identity = age::x25519::Identity::generate();
-        let recipient = identity.to_public();
-        let secret = identity.to_string();
-        let _daemon = serve_test_cache(&socket, &identity, std::time::Duration::from_secs(30));
-        let send = |line: String| {
-            let mut stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
-            stream.write_all(format!("{line}\n").as_bytes()).unwrap();
-            read_cache_line(&mut stream).unwrap().to_vec()
-        };
-        let over_maximum = (crate::cache::MAX_LEASE.as_secs() + 1).to_string();
-        for seconds in ["0", over_maximum.as_str(), "18446744073709551616", "1h", "+60", "-1", ""] {
-            let reply = send(format!("v2 lease {seconds} {recipient} {}", secret.expose_secret()));
-            assert_eq!(reply, b"err invalid lease", "{seconds:?}");
-        }
-        let other = age::x25519::Identity::generate();
-        let reply = send(format!("v2 lease 3600 {recipient} {}", other.to_string().expose_secret()));
-        assert_eq!(reply, b"err invalid identity");
-        assert!(
-            matches!(query_cache_state(&socket, &recipient).unwrap(), CacheState::Unlocked(CacheExpiry::Idle { .. })),
-            "a rejected lease must leave the idle cache in place"
-        );
-        let maximum = crate::cache::MAX_LEASE.as_secs();
-        assert!(send(format!("v2 lease {maximum} {recipient} {}", secret.expose_secret())).starts_with(b"ok "));
-        assert!(matches!(query_cache_state(&socket, &recipient).unwrap(), CacheState::Unlocked(CacheExpiry::Lease { .. })));
-    }
-
-    #[test]
-    fn identity_cache_lease_outlives_idle_expiry_and_ends_at_its_deadline() {
-        let test_dir = TestDir::new();
-        let socket = test_dir.path().join("cache.sock");
-        let identity = age::x25519::Identity::generate();
-        let recipient = identity.to_public();
-        let idle_ttl = std::time::Duration::from_millis(200);
-        let _daemon = serve_test_cache(&socket, &identity, idle_ttl);
-
-        let deadline = request_lease(&socket, &recipient, &identity, LeaseDuration::from_secs(3).unwrap())
-            .unwrap()
-            .expect("a running daemon accepts a lease");
-        let leased = CacheState::Unlocked(CacheExpiry::Lease { deadline });
-        assert_eq!(query_cache_state(&socket, &recipient).unwrap(), leased);
-
-        std::thread::sleep(idle_ttl * 3);
-        assert!(fetch_cached_identity(&socket, &recipient).unwrap().is_some(), "a lease must survive the idle TTL");
-        assert_eq!(query_cache_state(&socket, &recipient).unwrap(), leased, "a read must not move the deadline");
-
-        wait_until_socket_is_removed(&socket, std::time::Duration::from_secs(10));
-        assert!(UtcTime::now().unwrap() >= deadline, "the lease ended before its deadline");
-        assert!(fetch_cached_identity(&socket, &recipient).unwrap().is_none());
-        assert_eq!(query_cache_state(&socket, &recipient).unwrap(), CacheState::Locked);
-    }
-
-    #[test]
-    fn unlock_replaces_the_lease_deadline_and_lock_revokes_it() {
-        let test_dir = TestDir::new();
-        let socket = test_dir.path().join("cache.sock");
-        let identity = age::x25519::Identity::generate();
-        let recipient = identity.to_public();
-        let _daemon = serve_test_cache(&socket, &identity, std::time::Duration::from_secs(30));
-        let lease = |text: &str| {
-            request_lease(&socket, &recipient, &identity, LeaseDuration::parse(text).unwrap())
-                .unwrap()
-                .expect("a running daemon accepts a lease")
-        };
-
-        let before = UtcTime::now().unwrap().unix_seconds();
-        let one_hour = lease("1h");
-        assert!((before + 3_600..=before + 3_601).contains(&one_hour.unix_seconds()), "{one_hour}");
-        let two_hours = lease("2h");
-        assert!(two_hours > one_hour);
-        assert_eq!(query_cache_state(&socket, &recipient).unwrap(), CacheState::Unlocked(CacheExpiry::Lease { deadline: two_hours }));
-        let half_hour = lease("30m");
-        assert!(half_hour < one_hour);
-        let shortened = CacheState::Unlocked(CacheExpiry::Lease { deadline: half_hour });
-        assert_eq!(query_cache_state(&socket, &recipient).unwrap(), shortened);
-
-        store_cached_identity(&socket, &recipient, &identity).unwrap();
-        assert_eq!(query_cache_state(&socket, &recipient).unwrap(), shortened, "storing after a read keeps the lease");
-
-        assert_eq!(clear_identity_cache_at(&socket).unwrap(), CacheClearResult::Cleared);
-        assert!(!socket.exists());
-        assert_eq!(query_cache_state(&socket, &recipient).unwrap(), CacheState::Locked);
-        assert!(fetch_cached_identity(&socket, &recipient).unwrap().is_none());
-    }
-
-    #[test]
-    fn cache_status_reports_each_state_and_does_not_extend_idle_expiry() {
-        let test_dir = TestDir::new();
-        let identity = age::x25519::Identity::generate();
-        let recipient = identity.to_public();
-
-        let absent = test_dir.path().join("absent.sock");
-        assert_eq!(query_cache_state(&absent, &recipient).unwrap(), CacheState::Locked);
-        assert!(!absent.exists(), "status must not start a daemon");
-
-        let long_lived = test_dir.path().join("idle.sock");
-        let ttl = std::time::Duration::from_secs(15 * 60);
-        let _long_lived_daemon = serve_test_cache(&long_lived, &identity, ttl);
-        let before = UtcTime::now().unwrap();
-        match query_cache_state(&long_lived, &recipient).unwrap() {
-            CacheState::Unlocked(CacheExpiry::Idle { expires_at }) => {
-                assert!(expires_at <= before.plus(ttl) && expires_at >= before.plus(ttl - std::time::Duration::from_secs(5)), "{expires_at}");
-            }
-            other => panic!("expected an idle cache, got {other}"),
-        }
-        let other = age::x25519::Identity::generate().to_public();
-        assert_eq!(query_cache_state(&long_lived, &other).unwrap(), CacheState::Locked);
-        assert_eq!(clear_identity_cache_at(&long_lived).unwrap(), CacheClearResult::Cleared);
-
-        let short_lived = test_dir.path().join("short.sock");
-        let _short_lived_daemon = serve_test_cache(&short_lived, &identity, std::time::Duration::from_millis(300));
-        let started = std::time::Instant::now();
-        while query_cache_state(&short_lived, &recipient).unwrap() != CacheState::Locked {
-            assert!(started.elapsed() < std::time::Duration::from_secs(5), "status queries kept an idle cache alive");
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        wait_until_socket_is_removed(&short_lived, std::time::Duration::from_secs(5));
-    }
-
-    fn serve_legacy_cache(
-        socket: &std::path::Path,
-        identity: &age::x25519::Identity,
-    ) -> TestCacheDaemon<Vec<Vec<u8>>> {
-        use std::io::Write;
-        let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
-        let owner = socket.to_path_buf();
-        let socket = socket.to_path_buf();
-        let recipient = identity.to_public().to_string();
-        let secret = identity.to_string().expose_secret().to_owned();
-        let thread = std::thread::spawn(move || {
-            let mut requests = Vec::new();
-            for stream in listener.incoming() {
-                let mut stream = stream.unwrap();
-                let line = read_cache_line(&mut stream).unwrap();
-                requests.push(line.to_vec());
-                if line.as_slice() == b"lock" {
-                    fs::remove_file(&socket).unwrap();
-                    stream.write_all(b"ok\n").unwrap();
-                    return requests;
-                }
-                let reply = match line.strip_prefix(b"get ") {
-                    Some(want) if want == recipient.as_bytes() => format!("ok {secret}\n").into_bytes(),
-                    Some(_) => b"miss\n".to_vec(),
-                    None if line.starts_with(b"put ") => b"ok\n".to_vec(),
-                    None => b"err unknown request\n".to_vec(),
-                };
-                stream.write_all(&reply).unwrap();
-            }
-            requests
-        });
-        TestCacheDaemon { socket: owner, thread: Some(thread) }
-    }
-
-    #[test]
-    fn daemon_without_protocol_v2_is_stopped_instead_of_misread() {
-        use std::io::Write;
-        assert_eq!(UNKNOWN_REQUEST_REPLY, b"err unknown request");
-        let test_dir = TestDir::new();
-        let socket = test_dir.path().join("cache.sock");
-        let identity = age::x25519::Identity::generate();
-        let recipient = identity.to_public();
-        let lease = LeaseDuration::parse("8h").unwrap();
-
-        let legacy = serve_legacy_cache(&socket, &identity);
-        assert_eq!(query_cache_state(&socket, &recipient).unwrap(), CacheState::Locked);
-        assert_eq!(legacy.finish(), [format!("v2 status {recipient}").into_bytes(), b"lock".to_vec()]);
-        assert!(!socket.exists());
-
-        let legacy = serve_legacy_cache(&socket, &identity);
-        assert!(fetch_cached_identity(&socket, &recipient).unwrap().is_none());
-        assert_eq!(legacy.finish().last().unwrap(), b"lock");
-
-        let legacy = serve_legacy_cache(&socket, &identity);
-        assert_eq!(request_lease(&socket, &recipient, &identity, lease).unwrap(), None);
-        assert_eq!(legacy.finish().last().unwrap(), b"lock");
-
-        let legacy = serve_legacy_cache(&socket, &identity);
-        assert!(matches!(put_cached_identity(&socket, &recipient, &identity).unwrap(), PutOutcome::NoDaemon));
-        assert_eq!(legacy.finish().last().unwrap(), b"lock");
-
-        let legacy = serve_legacy_cache(&socket, &identity);
-        assert_eq!(clear_identity_cache_at(&socket).unwrap(), CacheClearResult::Cleared);
-        assert_eq!(legacy.finish(), [b"lock".to_vec()]);
-
-        let _daemon = serve_test_cache(&socket, &identity, std::time::Duration::from_secs(30));
-        let mut legacy_client = std::os::unix::net::UnixStream::connect(&socket).unwrap();
-        legacy_client.write_all(format!("get {recipient}\n").as_bytes()).unwrap();
-        assert_eq!(read_cache_line(&mut legacy_client).unwrap().as_slice(), UNKNOWN_REQUEST_REPLY);
-        assert!(fetch_cached_identity(&socket, &recipient).unwrap().is_some(), "an unknown request must not stop a v2 daemon");
-        assert_eq!(clear_identity_cache_at(&socket).unwrap(), CacheClearResult::Cleared);
     }
 
     #[test]

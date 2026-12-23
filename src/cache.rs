@@ -79,7 +79,7 @@ impl UtcTime {
         self.0
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(test)]
     pub(crate) fn plus(self, duration: Duration) -> Self {
         Self(self.0.saturating_add(duration.as_secs()))
     }
@@ -112,34 +112,9 @@ impl fmt::Display for UtcTime {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CacheExpiry {
-    Idle { expires_at: UtcTime },
-    Lease { deadline: UtcTime },
-}
-
-#[cfg(any(target_os = "macos", test))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CacheState {
-    Locked,
-    Unlocked(CacheExpiry),
-}
-
-#[cfg(any(target_os = "macos", test))]
-impl fmt::Display for CacheState {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Locked => f.write_str("locked"),
-            Self::Unlocked(CacheExpiry::Idle { expires_at }) => write!(f, "unlocked idle {expires_at}"),
-            Self::Unlocked(CacheExpiry::Lease { deadline }) => write!(f, "unlocked lease {deadline}"),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{CacheExpiry, CacheState, LeaseDuration, LeaseDurationError, MAX_LEASE, UtcTime};
+    use super::{LeaseDuration, LeaseDurationError, MAX_LEASE, UtcTime};
 
     #[test]
     fn lease_duration_accepts_hours_minutes_and_their_combination_up_to_the_maximum() {
@@ -201,20 +176,6 @@ mod tests {
         ] {
             assert_eq!(UtcTime::from_unix_seconds(seconds).to_string(), text, "{seconds}");
         }
-    }
-
-    #[test]
-    fn cache_state_lines_name_the_state_policy_and_expiry() {
-        let at = UtcTime::from_unix_seconds(1_797_271_200);
-        assert_eq!(CacheState::Locked.to_string(), "locked");
-        assert_eq!(
-            CacheState::Unlocked(CacheExpiry::Idle { expires_at: at }).to_string(),
-            "unlocked idle 2026-12-14T18:00:00Z"
-        );
-        assert_eq!(
-            CacheState::Unlocked(CacheExpiry::Lease { deadline: at }).to_string(),
-            "unlocked lease 2026-12-14T18:00:00Z"
-        );
     }
 
     #[test]

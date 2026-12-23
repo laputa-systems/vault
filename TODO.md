@@ -3,21 +3,13 @@ Next: 11
 
 # Backlog: vault
 
-### VLT-10 · P0 · Named-secret leases only; eliminate store-wide identity caching
+### VLT-10 · P0 · Qualify and release named-secret leases on macOS
 
-- **Area:** security · CLI · Linux/macOS cache · upgrade
-- **Problem:** A normal read or an explicit lease currently retains a store-wide age identity, authorizing unrelated secrets. This violates the required least-privilege boundary.
-- **Recommendation:** Implement only explicit named leases, with independent fixed deadlines, no persistent master identity/passphrase, no implicit unlock, fail-closed noninteractive misses, targeted revocation, mutation invalidation, and legacy cache retirement. Keep existing encrypted store/recovery formats. See [#74](https://github.com/laputa-systems/vault/issues/74).
-- **Acceptance:** Exact-head native macOS arm64 and Linux amd64/arm64 musl verification; negative tests for unrelated keys and mixed exec; expiry, concurrent set/rm/lock, missing/invalid keys, stale daemon, migration, crash and recovery. Remove obsolete identity-cache implementation/tests and fleet callsites; no merge/release before qualification.
-- **Effort:** L
-
-### VLT-9 · P3 · The macOS idle-cache expiry test fails on m1-max
-
-- **Area:** tests · macOS identity cache
-- **Where:** src/macos.rs `identity_cache_expires_after_inactivity` (the first `fetch_cached_identity` assertion)
-- **Problem:** The test serves a cache with a 100 ms idle timeout and asserts the first fetch still finds the identity. On m1-max (load average about 6, 2026-12-18) it failed in 4 of 6 runs with the 30-day lease change and in 3 of 3 on `b29edaf` before it, so it is a timing race in the test, not a cache regression; the hosted macOS runner passed it in release run 50370634416.
-- **Recommendation:** Prove expiry without racing the first read: hold the daemon's clock or start the idle window only after the first fetch, then assert expiry. Regression: run the test 50 times under `cpu-guard` load on m1-max with no failure.
-- **Fix with:** root-cause
+- **Area:** Needs owner · security · macOS Secure Enclave · release
+- **Where:** src/macos.rs, src/lease_cache.rs; [#74](https://github.com/laputa-systems/vault/issues/74)
+- **Problem:** The latest release and the binaries installed from it still cache a store-wide age identity, so one unlock authorizes unrelated secrets. Main has only named leases and is qualified on Linux amd64 and arm64 musl, but the Secure Enclave path needs a person at the Mac.
+- **Recommendation:** On native macOS arm64 with a disposable store, run the two ignored Secure Enclave tests, then unlock one name, confirm an unrelated name is refused without a prompt, lock it, and recover the store. Release from the qualified commit, install it, and close #74.
+- **Fix with:** none
 - **Effort:** S
 
 ### VLT-3 · P3 · Cross-Mac recovery has no end-to-end check
@@ -29,12 +21,12 @@ Next: 11
 - **Fix with:** test-audit
 - **Effort:** M
 
-### VLT-4 · P3 · Port the native cache startup test from the stranded branches
+### VLT-4 · P3 · No macOS test starts the named-lease daemon
 
 - **Area:** tests
-- **Where:** commit 7d88e51a:tests/cache_spawn.rs; Cargo.toml test targets
-- **Problem:** The stranded branches carry a native cache startup test that needs its own Cargo test target; it was not ported when the other branch tests landed, so cache spawn and startup on macOS have no witness on main.
-- **Recommendation:** Port the test with its Cargo test target, prove it with one injected startup fault, then delete the stranded branches.
+- **Where:** src/lease_cache.rs `connect_or_start`, `run`; tests/terminal_cli.rs `named_lease_lifecycle_is_fully_headless` (Linux only)
+- **Problem:** The real daemon lifecycle runs only on Linux. macOS covers expiry and the protocol in process, so a failure to spawn, bind or detach the daemon there would reach users unseen. The stranded branches' cache_spawn.rs covered the removed store-wide cache and cannot be ported.
+- **Recommendation:** Start the daemon through the test binary on macOS with synthetic values, read and lock a name, and prove the test with one injected startup fault. Then delete the stranded branches (origin/deslop/budget-receipt, origin/deslop/store-gate) after checking they hold nothing else.
 - **Fix with:** none
 - **Effort:** S
 
