@@ -1011,7 +1011,7 @@ mod tests {
         open_data_home, open_store, read_age_values, recover_at,
         secret_filename, set_secret_at, validate_store_name,
         PRIVATE_DIRECTORY_MODE, validate_recovery_identity,
-        cache_socket_path, clear_identity_cache_at, read_cache_line, retire_legacy,
+        cache_socket_path, clear_identity_cache_at, read_cache_line, set_cache_timeouts,
     };
     use age::secrecy::{ExposeSecret, SecretString};
     use std::ffi::OsString;
@@ -1666,12 +1666,10 @@ mod tests {
         let write = set_secret_at(test_dir.path(), "TOKEN", b"from-cache", |_| {
             panic!("an existing store must not prompt for a new recovery passphrase")
         });
-        let cleanup = retire_legacy(test_dir.path());
         let requests = daemon.join().unwrap();
 
         let error = write.unwrap_err();
         assert!(error.starts_with("vault: Secure Enclave sidecar is corrupt:"), "{error}");
-        cleanup.unwrap();
         assert_eq!(requests, b"lock");
         assert!(!socket.exists());
         assert!(!secrets.join(secret_filename("TOKEN").unwrap()).exists());
@@ -1712,9 +1710,22 @@ mod tests {
     fn serve_legacy_cache(socket: &std::path::Path) -> std::thread::JoinHandle<Vec<u8>> {
         use std::io::Write;
         let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
         let socket = socket.to_path_buf();
         std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(std::time::Instant::now() < deadline, "nothing contacted the legacy cache");
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("accept on the legacy cache: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            set_cache_timeouts(&stream).unwrap();
             let request = read_cache_line(&mut stream).unwrap();
             fs::remove_file(socket).unwrap();
             stream.write_all(b"ok\n").unwrap();
