@@ -838,6 +838,11 @@ mod unix_pty {
         success(authenticated(&home, &["isset", "A"], Some(b"value-a"), &[
             ("Create master passphrase: ", passphrase), ("Confirm master passphrase: ", passphrase)
         ]));
+        let sealed = std::fs::read(home.path().join("vault/identity.age")).unwrap();
+        let header = String::from_utf8_lossy(&sealed);
+        let stanza = header.lines().find(|line| line.starts_with("-> scrypt ")).unwrap();
+        let work_factor: u8 = stanza.rsplit(' ').next().unwrap().parse().unwrap();
+        assert!(work_factor >= 10, "the CLI sealed its identity with a cheap work factor {work_factor}");
         success(authenticated(&home, &["isset", "B"], Some(b"value-b"), &auth));
         denied(run(&["get", "A"]));
         let mut one_shot = Vec::new();

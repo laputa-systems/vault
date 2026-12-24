@@ -48,7 +48,9 @@ pub(crate) fn encrypt_identity(
     plaintext: &[u8],
     passphrase: SecretString,
 ) -> Result<Vec<u8>, String> {
-    let encryptor = passphrase_encryptor(passphrase);
+    let recipient = passphrase_recipient(passphrase);
+    let encryptor = Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
+        .map_err(|source| format!("vault: encrypt private identity failed: {source}"))?;
     let mut ciphertext = Vec::new();
     let mut writer = encryptor
         .wrap_output(&mut ciphertext)
@@ -62,16 +64,12 @@ pub(crate) fn encrypt_identity(
     Ok(ciphertext)
 }
 
-#[cfg(not(test))]
-fn passphrase_encryptor(passphrase: SecretString) -> Encryptor {
-    Encryptor::with_user_passphrase(passphrase)
-}
-
-#[cfg(test)]
-fn passphrase_encryptor(passphrase: SecretString) -> Encryptor {
+fn passphrase_recipient(passphrase: SecretString) -> age::scrypt::Recipient {
+    #[cfg_attr(not(test), expect(unused_mut))]
     let mut recipient = age::scrypt::Recipient::new(passphrase);
+    #[cfg(test)]
     recipient.set_work_factor(2);
-    Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient)).unwrap()
+    recipient
 }
 
 pub(crate) fn decrypt_identity(
