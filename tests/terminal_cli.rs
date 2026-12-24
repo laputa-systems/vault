@@ -777,6 +777,32 @@ mod unix_pty {
         TestChild(Some(launch_headless(home.path(), args, Stdio::null()).unwrap())).finish()
     }
 
+    // The store the CLI creates costs seconds of scrypt per authentication. Stores
+    // that do not test that cost start from an identity sealed with a cheap one.
+    #[cfg(target_os = "linux")]
+    fn seed_store_with_cheap_passphrase(home: &TestDataHome, passphrase: &str) {
+        use age::secrecy::{ExposeSecret, SecretString};
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        let store = home.path().join("vault");
+        let mut directory = std::fs::DirBuilder::new();
+        directory.recursive(true).mode(0o700).create(store.join("secrets")).unwrap();
+        let identity = age::x25519::Identity::generate();
+        let mut wrapper = age::scrypt::Recipient::new(SecretString::from(passphrase.to_owned()));
+        wrapper.set_work_factor(2);
+        let private_key = format!("{}\n", identity.to_string().expose_secret());
+        let sealed = age::encrypt(&wrapper, private_key.as_bytes()).unwrap();
+        let recipient = format!("{}\n", identity.to_public());
+        for (name, contents) in [
+            ("identity.age", sealed.as_slice()),
+            ("recipient", recipient.as_bytes()),
+            (".named-leases-v1", b"named-leases-v1\n"),
+        ] {
+            let mut options = std::fs::OpenOptions::new();
+            let mut file = options.write(true).create_new(true).mode(0o600).open(store.join(name)).unwrap();
+            file.write_all(contents).unwrap();
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn named_lease_lifecycle_is_fully_headless() {
@@ -878,9 +904,8 @@ mod unix_pty {
         // A different store with an identically named key cannot use this store's lease.
         let other = TestDataHome::new().unwrap();
         let _other_revoke = Revoke(&other);
-        success(authenticated(&other, &["isset", "B"], Some(b"other-store"), &[
-            ("Create master passphrase: ", passphrase), ("Confirm master passphrase: ", passphrase)
-        ]));
+        seed_store_with_cheap_passphrase(&other, passphrase);
+        success(authenticated(&other, &["isset", "B"], Some(b"other-store"), &auth));
         denied(headless(&other, &["get", "B"]));
         success(authenticated(&other, &["unlock", "B", "--for", "1h"], None, &auth));
         assert_eq!(success(headless(&other, &["get", "B"])), "other-store\n");
@@ -944,9 +969,8 @@ mod unix_pty {
             let race = TestDataHome::new().unwrap();
             let _race_revoke = Revoke(&race);
             let run = |args: &[&str]| headless(&race, args);
-            success(authenticated(&race, &["isset", "A"], Some(b"original"), &[
-                ("Create master passphrase: ", passphrase), ("Confirm master passphrase: ", passphrase)
-            ]));
+            seed_store_with_cheap_passphrase(&race, passphrase);
+            success(authenticated(&race, &["isset", "A"], Some(b"original"), &auth));
             success(authenticated(&race, &["isset", "B"], Some(b"control"), &auth));
             assert_eq!(run(&["status"]).status.code(), Some(1));
             let unlock_a = (&["unlock", "A", "--for", "1h"][..], None);
