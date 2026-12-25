@@ -1,5 +1,5 @@
 Prefix: VLT
-Next: 11
+Next: 12
 
 # Backlog: vault
 
@@ -65,3 +65,14 @@ Next: 11
 - **Recommendation:** Verify the isolated private keyring fixture on both native musl CI architectures. Verify the restricted-backend policy separately; an unavailable backend does not prove legacy entries are absent.
 - **Fix with:** none
 - **Effort:** S
+
+### VLT-11 · P3 · No version output to name the installed build
+
+- **Area:** Owned-tool CLI
+- **Where:** `src/main.rs`; `tests/integration.rs`; https://github.com/joshuarli/usr/blob/728d4a2b/dotfiles/base/.agents/standards/design-cli.md#owned-tools
+- **Problem:** `vault --version` exits 1, so nothing on the command line says which build is installed.
+- **Recommendation:** Print the name, the version and the source revision embedded at build time for `--version`, and end it with the maintainer footer once when stdout is a terminal. Keep the redirected output one plain line. Test both on a PTY and redirected.
+- **Acceptance:** A PTY test and a redirected test cover the version output, and the next release prints it.
+- **Fix with:** none
+- **Effort:** S
+
