@@ -334,12 +334,16 @@ fn handle(stream: &mut UnixStream, entries: &mut Entries) -> io::Result<()> {
                 .checked_add(Duration::from_secs(lease.as_secs()))
                 .ok_or_else(invalid)?;
             entries.retain(|(name, _)| !names.contains(name));
-            for (name, value) in names.into_iter().zip(values) {
-                entries.push((name, Entry { value, deadline, monotonic }));
+            for (name, value) in names.iter().zip(values) {
+                entries.push((name.clone(), Entry { value, deadline, monotonic }));
             }
             entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-            stream.write_all(&[OK])?;
-            stream.write_all(&deadline.unix_seconds().to_be_bytes())?;
+            let told = stream.write_all(&[OK]).and_then(|()| stream.write_all(&deadline.unix_seconds().to_be_bytes()));
+            if told.is_err() {
+                // It went after the check above, and has told its user the same.
+                entries.retain(|(name, _)| !names.contains(name));
+            }
+            return told;
         }
         LOCK => {
             if names.is_empty() {
@@ -505,6 +509,15 @@ mod tests {
             assert_eq!(find_entry(&entries, "A").is_none(), gone);
             drop(client);
         }
+        // Still there when the daemon looks, but not to be told.
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        request(&mut client, PUT, &["A"]).unwrap();
+        client.write_all(&60u64.to_be_bytes()).unwrap();
+        write_blob(&mut client, b"synthetic").unwrap();
+        client.shutdown(std::net::Shutdown::Read).unwrap();
+        entries.clear();
+        assert!(handle(&mut server, &mut entries).is_err());
+        assert!(entries.is_empty());
     }
 
     #[test]
