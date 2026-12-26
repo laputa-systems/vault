@@ -514,7 +514,7 @@ mod tests {
         request(&mut client, PUT, &["A"]).unwrap();
         client.write_all(&60u64.to_be_bytes()).unwrap();
         write_blob(&mut client, b"synthetic").unwrap();
-        client.shutdown(std::net::Shutdown::Read).unwrap();
+        server.shutdown(std::net::Shutdown::Write).unwrap();
         entries.clear();
         assert!(handle(&mut server, &mut entries).is_err());
         assert!(entries.is_empty());
