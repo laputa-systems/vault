@@ -397,15 +397,15 @@ pub(crate) fn run(path: &Path) -> Result<(), String> {
             if !entries.is_empty() {
                 idle_since = Instant::now();
             }
-            if entries.is_empty() && idle_since.elapsed() >= START_GRACE {
-                // Leave the inert socket for the next exclusive-lock startup to remove.
-                return Ok(());
-            }
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     let _ = handle(&mut stream, &mut entries);
                     idle_since = Instant::now();
                 }
+                // Only with nobody waiting, or the client that just connected would lose its answer. The inert
+                // socket is left for the next exclusive-lock startup to remove.
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock
+                    && entries.is_empty() && idle_since.elapsed() >= START_GRACE => return Ok(()),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(25)),
                 Err(e) => return Err(e),
             }

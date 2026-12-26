@@ -822,6 +822,21 @@ mod unix_pty {
         }
     }
 
+    /// The process that serves this disposable store's leases.
+    #[cfg(target_os = "linux")]
+    fn lease_daemon(home: &TestDataHome) -> c_int {
+        use std::os::fd::AsRawFd;
+        let stream = std::os::unix::net::UnixStream::connect(home.path().join("vault/leases.sock")).unwrap();
+        let mut peer = libc::ucred { pid: 0, uid: 0, gid: 0 };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: valid writable buffer for this test's own connected socket.
+        assert_eq!(unsafe { libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET,
+            libc::SO_PEERCRED, (&mut peer as *mut libc::ucred).cast(), &mut len) }, 0);
+        assert!(peer.pid > 1 && peer.pid != std::process::id() as libc::pid_t);
+        assert_eq!(peer.uid, unsafe { libc::geteuid() });
+        peer.pid
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn named_lease_lifecycle_is_fully_headless() {
@@ -929,18 +944,7 @@ mod unix_pty {
         assert_eq!(success(run(&["get", "A"])), "recreated\n");
         // Exercise daemon shutdown and stale socket restart without any real
         // credentials or process outside this disposable store.
-        let socket = home.path().join("vault/leases.sock");
-        let stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
-        use std::os::fd::AsRawFd;
-        let mut peer = libc::ucred { pid: 0, uid: 0, gid: 0 };
-        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        // SAFETY: valid writable buffer for this test's own connected socket.
-        assert_eq!(unsafe { libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET,
-            libc::SO_PEERCRED, (&mut peer as *mut libc::ucred).cast(), &mut len) }, 0);
-        assert!(peer.pid > 1 && peer.pid != std::process::id() as libc::pid_t);
-        assert_eq!(peer.uid, unsafe { libc::geteuid() });
-        assert_eq!(unsafe { kill(peer.pid, libc::SIGKILL) }, 0);
-        drop(stream);
+        assert_eq!(unsafe { kill(lease_daemon(&home), libc::SIGKILL) }, 0);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if run(&["status"]).status.code() == Some(1) { break; }
@@ -1062,6 +1066,28 @@ mod unix_pty {
             assert!(lock.wait().unwrap().success());
             assert_eq!(headless(&home, &["status"]).status.code(), Some(1), "{args:?}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_client_that_comes_as_the_idle_daemon_ends_is_answered() {
+        let home = TestDataHome::new().unwrap();
+        let passphrase = "synthetic test master passphrase";
+        let auth = [("Master passphrase: ", passphrase)];
+        seed_store_with_cheap_passphrase(&home, passphrase);
+        assert!(authenticated(&home, &["isset", "A"], Some(b"value"), &auth).status.success());
+        assert!(authenticated(&home, &["unlock", "A", "--for", "1h"], None, &auth).status.success());
+        let _revoke = Revoke(&home);
+        let daemon = lease_daemon(&home);
+        assert!(headless(&home, &["lock"]).status.success());
+        // Held still, the daemon wakes to a client that waits and an idle time that has run out.
+        assert_eq!(unsafe { kill(daemon, libc::SIGSTOP) }, 0);
+        let status = TestChild(Some(launch_headless(home.path(), &["status"], Stdio::null()).unwrap()));
+        thread::sleep(Duration::from_millis(3200));
+        assert_eq!(unsafe { kill(daemon, libc::SIGCONT) }, 0);
+        let status = status.finish();
+        assert_eq!((status.status.code(), status.stdout.as_slice()), (Some(1), b"locked\n".as_slice()),
+            "{}", String::from_utf8_lossy(&status.stderr));
     }
 
     #[cfg(target_os = "linux")]
