@@ -24,6 +24,9 @@ mod store;
 mod linux;
 
 #[cfg(target_os = "linux")]
+mod relay;
+
+#[cfg(target_os = "linux")]
 use crate::linux as storage;
 
 use std::fs::OpenOptions;
@@ -733,12 +736,16 @@ fn run_child(
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
 
+    #[cfg(target_os = "linux")]
+    let relay = relay::Relay::new();
     let spawn_result = command.spawn();
     drop(command);
     for (_, value) in environment {
         value.zeroize();
     }
     let mut child = spawn_result.map_err(CliError::Spawn)?;
+    #[cfg(target_os = "linux")]
+    relay.attend(&child);
     match child.wait() {
         Ok(status) => {
             #[cfg(unix)]

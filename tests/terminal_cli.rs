@@ -1027,6 +1027,39 @@ mod unix_pty {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_running_command_gets_the_signals_sent_to_vault_and_vault_waits_for_it() {
+        let home = TestDataHome::new().unwrap();
+        // A command that ends in its own time, with a status that tells which signal it got.
+        let script = "for s in 1 2 3 15; do trap \"sleep 0.2; echo ended; exit $((s + 40))\" $s; done; \
+            echo ready; for i in $(seq 100); do sleep 0.05; done; echo not reached";
+        for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM] {
+            let mut child = launch_headless(home.path(), &["--", "sh", "-c", script], Stdio::null()).unwrap();
+            let mut output = child.stdout.take().unwrap();
+            let mut ready = [0; 6];
+            output.read_exact(&mut ready).unwrap();
+            assert_eq!(unsafe { kill(child.id() as c_int, signal) }, 0);
+            let mut rest = String::new();
+            let status = child.wait().unwrap();
+            output.read_to_string(&mut rest).unwrap();
+            assert_eq!((status.code(), rest.as_str()), (Some(40 + signal), "ended\n"));
+        }
+
+        // Ctrl-C at the terminal reaches the command once, and vault doesn't leave before it.
+        let (mut master, slave) = open_pty().unwrap();
+        let script = "trap 'n=$((n + 1))' 2; echo ready; for i in 1 2 3 4 5 6; do sleep 0.05; done; echo $n; exit 9";
+        let mut child = launch_with_controlling_tty(&slave, home.path(), &["--", "sh", "-c", script], Stdio::null()).unwrap();
+        let mut output = child.stdout.take().unwrap();
+        let mut ready = [0; 6];
+        output.read_exact(&mut ready).unwrap();
+        master.write_all(b"\x03").unwrap();
+        let status = child.wait().unwrap();
+        let mut rest = String::new();
+        output.read_to_string(&mut rest).unwrap();
+        assert_eq!((status.code(), rest.as_str()), (Some(9), "1\n"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn invalid_linux_name_fails_before_reading_piped_input() {
         let data_home = TestDataHome::new().unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_vault"))
