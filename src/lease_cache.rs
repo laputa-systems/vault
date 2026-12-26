@@ -282,6 +282,14 @@ fn expire_at(entries: &mut Entries, now: UtcTime, monotonic: Duration) {
     entries.retain(|(_, entry)| now < entry.deadline && monotonic < entry.monotonic);
 }
 
+/// Whether the client, which has sent all of its request, is still there for the reply.
+fn still_waiting(stream: &mut UnixStream) -> io::Result<bool> {
+    stream.set_nonblocking(true)?;
+    let more = stream.read(&mut [0]);
+    stream.set_nonblocking(false)?;
+    Ok(more.is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock))
+}
+
 fn handle(stream: &mut UnixStream, entries: &mut Entries) -> io::Result<()> {
     timeouts(stream)?;
     let op = read_u8(stream)?;
@@ -312,6 +320,10 @@ fn handle(stream: &mut UnixStream, entries: &mut Entries) -> io::Result<()> {
             }
             if entries.iter().filter(|(name, _)| !names.contains(name)).count() + names.len() > MAX_NAMES {
                 return stream.write_all(&[REJECT]);
+            }
+            // A client that has gone has told its user that the unlock failed.
+            if !still_waiting(stream)? {
+                return Ok(());
             }
             let deadline = clock()?.lease_deadline(lease);
             let monotonic = suspend_elapsed()?
@@ -455,6 +467,22 @@ mod tests {
         client.shutdown(std::net::Shutdown::Write).unwrap();
         assert_eq!(handle(&mut server, &mut entries).unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn an_unlock_whose_client_gave_up_grants_nothing() {
+        let mut entries = Entries::new();
+        for gone in [false, true] {
+            let (mut client, mut server) = UnixStream::pair().unwrap();
+            request(&mut client, PUT, &["A"]).unwrap();
+            client.write_all(&60u64.to_be_bytes()).unwrap();
+            write_blob(&mut client, b"synthetic").unwrap();
+            let client = (!gone).then_some(client);
+            entries.clear();
+            let _ = handle(&mut server, &mut entries);
+            assert_eq!(find_entry(&entries, "A").is_none(), gone);
+            drop(client);
+        }
     }
 
     #[test]
