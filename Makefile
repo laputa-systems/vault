@@ -13,8 +13,8 @@ test:
 	cargo test
 
 lint-ci:
-	docker run --rm --init --platform "$(PLATFORM)" $(KACHE_DOCKER_ARGS) -e CI -v "$(CURDIR):/vault" -w /vault "$(IMAGE)" \
-	  CARGO_BUILD_WARNINGS=deny cargo check --all-targets --all-features
+	docker run --rm --init --platform "$(PLATFORM)" $(KACHE_DOCKER_ARGS) -e CI -e CARGO_BUILD_WARNINGS=deny \
+	  -v "$(CURDIR):/vault" -w /vault "$(IMAGE)" cargo check --all-targets --all-features
 
 test-ci:
 	docker run --rm --init --security-opt seccomp=unconfined --platform "$(PLATFORM)" $(KACHE_DOCKER_ARGS) -e CI -v "$(CURDIR):/vault" -w /vault "$(IMAGE)" sh -ec '\
