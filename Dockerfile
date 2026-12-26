@@ -171,4 +171,26 @@ fi
 exec cargo "$@"
 EOF
 
+# rustc passes -static -no-pie for musl executables. Clang 23 ignores
+# -no-pie on static links and reports it as an unused driver argument.
+RUN cat > /usr/local/bin/musl-clang <<'EOF' \
+    && chmod +x /usr/local/bin/musl-clang
+#!/bin/sh
+set -eu
+for arg do
+    if [ "$arg" = -static ]; then
+        for option do
+            shift
+            if [ "$option" != -no-pie ]; then
+                set -- "$@" "$option"
+            fi
+        done
+        break
+    fi
+done
+exec clang "$@"
+EOF
+ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=/usr/local/bin/musl-clang \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=/usr/local/bin/musl-clang
+
 WORKDIR /vault
