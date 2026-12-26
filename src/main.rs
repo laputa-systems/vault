@@ -1,4 +1,5 @@
 use rustix::termios::{LocalModes, OptionalActions, Termios, tcgetattr, tcsetattr};
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
@@ -7,7 +8,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use age::secrecy::SecretString;
 use zeroize::{Zeroize, Zeroizing};
 use crate::cache::{LEASE_DURATION_FORMS, LeaseDuration, LeaseDurationError, MAX_LEASE, UtcTime};
-use crate::store::MAX_SECRET_BYTES;
+use crate::store::{MAX_SECRET_BYTES, shown_name};
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -22,6 +23,9 @@ mod store;
 
 #[cfg(target_os = "linux")]
 mod linux;
+
+#[cfg(target_os = "linux")]
+mod relay;
 
 #[cfg(target_os = "linux")]
 use crate::linux as storage;
@@ -299,7 +303,7 @@ impl CliError {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     match run(&args) {
         Ok(status) => status,
         Err(error @ CliError::Interrupted(_)) => error.exit_code(),
@@ -310,18 +314,25 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(args: &[String]) -> Result<ExitCode, CliError> {
+/// Names and values are text. Only a command and its arguments may hold any bytes, as file names do.
+fn text(args: &[OsString]) -> Result<Vec<String>, CliError> {
+    args.iter().map(|arg| arg.to_str().map(str::to_owned)).collect::<Option<_>>()
+        .ok_or_else(|| CliError::InvalidInput("vault: a name or value is not valid UTF-8".to_owned()))
+}
+
+fn run(args: &[OsString]) -> Result<ExitCode, CliError> {
     if args.is_empty() {
         write_usage()?;
         return Ok(ExitCode::SUCCESS);
     }
 
-    if matches!(args[0].as_str(), "-h" | "--help" | "help") {
+    let first = args[0].to_str().unwrap_or_default();
+    if matches!(first, "-h" | "--help" | "help") {
         write_usage()?;
         return Ok(ExitCode::SUCCESS);
     }
-    if let Some(spec) = COMMANDS.iter().find(|spec| spec.name == args[0]) {
-        let rest = &args[1..];
+    if let Some(spec) = COMMANDS.iter().find(|spec| spec.name == first) {
+        let rest = &text(&args[1..])?[..];
         if spec.arguments != CommandArguments::SecretName && rest.len() == 1 && matches!(rest[0].as_str(), "-h" | "--help") {
             write_command_help(spec)?;
             return Ok(ExitCode::SUCCESS);
@@ -342,14 +353,14 @@ fn run(args: &[String]) -> Result<ExitCode, CliError> {
         }
         return Ok(ExitCode::SUCCESS);
     }
-    if args[0] == lease_cache::DAEMON_ARG {
+    if first == lease_cache::DAEMON_ARG {
         if args.len() != 2 {
             return Err(CliError::Usage("vault: named lease daemon requires a socket path".to_owned()));
         }
         return lease_cache::run(std::path::Path::new(&args[1]))
             .map(|()| ExitCode::SUCCESS).map_err(CliError::Storage);
     }
-    if args[0] == "__cache-daemon" {
+    if first == "__cache-daemon" {
         return Err(CliError::Usage("vault: legacy identity-cache daemon is retired".to_owned()));
     }
     exec_mode(args)
@@ -496,7 +507,7 @@ fn validate_lease_names(args: &[String]) -> Result<Vec<&str>, CliError> {
     for name in args {
         if name.is_empty() || name.starts_with('-') || name.contains(['*', '?', '[', ']']) ||
             name.chars().any(char::is_control) || names.contains(&name.as_str()) {
-            return Err(CliError::InvalidInput(format!("vault: expected a distinct literal secret name, got {name:?}")));
+            return Err(CliError::InvalidInput(format!("vault: expected a distinct literal secret name, got {}", shown_name(name))));
         }
         names.push(name.as_str());
     }
@@ -508,6 +519,9 @@ fn validate_lease_names(args: &[String]) -> Result<Vec<&str>, CliError> {
 
 fn cmd_lock(args: &[String]) -> Result<(), CliError> {
     let names = validate_lease_names(args)?;
+    #[cfg(target_os = "linux")]
+    storage::lock_named(&names, report_identity_cache_warning).map_err(CliError::Storage)?;
+    #[cfg(target_os = "macos")]
     storage::lock_named(&names).map_err(CliError::Storage)?;
     write_stdout(b"leases cleared\n")
 }
@@ -682,8 +696,8 @@ fn report_identity_cache_warning(message: &str) -> io::Result<()> {
     stderr.flush()
 }
 
-fn parse_exec_args(args: &[String]) -> Result<(&[String], &[String]), CliError> {
-    let Some(dash_pos) = args.iter().position(|arg| arg == "--") else {
+fn parse_exec_args<T: AsRef<OsStr>>(args: &[T]) -> Result<(&[T], &[T]), CliError> {
+    let Some(dash_pos) = args.iter().position(|arg| arg.as_ref() == "--") else {
         return Err(CliError::InvalidInput(
             "vault: expected '--' before command".to_owned(),
         ));
@@ -698,11 +712,12 @@ fn parse_exec_args(args: &[String]) -> Result<(&[String], &[String]), CliError> 
     Ok((specs, command))
 }
 
-fn exec_mode(args: &[String]) -> Result<ExitCode, CliError> {
+fn exec_mode(args: &[OsString]) -> Result<ExitCode, CliError> {
     let (specs, cmd_args) = parse_exec_args(args)?;
+    let specs = text(specs)?;
     let mut resolved_specs = Vec::with_capacity(specs.len());
     let mut names = Vec::new();
-    for spec in specs {
+    for spec in &specs {
         let spec = parse_env_spec(spec);
         if let EnvSpec::Secret(name) = &spec {
             names.push(*name);
@@ -722,7 +737,7 @@ fn exec_mode(args: &[String]) -> Result<ExitCode, CliError> {
 }
 
 fn run_child(
-    cmd_args: &[String],
+    cmd_args: &[impl AsRef<OsStr>],
     environment: &mut [(String, String)],
 ) -> Result<ExitCode, CliError> {
     let mut command = Command::new(&cmd_args[0]);
@@ -733,12 +748,16 @@ fn run_child(
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
 
+    #[cfg(target_os = "linux")]
+    let relay = relay::Relay::new();
     let spawn_result = command.spawn();
     drop(command);
     for (_, value) in environment {
         value.zeroize();
     }
     let mut child = spawn_result.map_err(CliError::Spawn)?;
+    #[cfg(target_os = "linux")]
+    relay.attend(&child);
     match child.wait() {
         Ok(status) => {
             #[cfg(unix)]
@@ -795,6 +814,13 @@ fn read_secret(name: &str, silent: bool) -> Result<String, CliError> {
         if signal != 0 {
             value.zeroize();
             return Err(CliError::Interrupted(signal));
+        }
+        // The terminal hands over keys such as Ctrl-U, Ctrl-D and the arrows as they are, and no one sees that here.
+        if let Some(key) = value.bytes().find(|byte| byte.is_ascii_control() && *byte != b'\t') {
+            value.zeroize();
+            return Err(CliError::InvalidInput(format!(
+                "vault: {name}: nothing stored: a control key (byte 0x{key:02x}) is in the typed value; to store one, pipe the value in"
+            )));
         }
         Ok(value)
     } else {

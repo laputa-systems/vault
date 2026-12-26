@@ -146,6 +146,14 @@ pub(crate) fn validate_identity_recipient(
     Ok(())
 }
 
+/// A refused name for an error message. What follows a '=' was meant to be a value, and that has no place in a log.
+pub(crate) fn shown_name(name: &str) -> String {
+    match name.split_once('=') {
+        Some((name, _)) => format!("\"{}=...\" (a literal has a name, exactly one '=' and a value)", name.escape_debug()),
+        None => format!("{name:?}"),
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn validate_name(name: &str) -> Result<(), String> {
     let bytes = name.as_bytes();
@@ -157,7 +165,7 @@ pub(crate) fn validate_name(name: &str) -> Result<(), String> {
             .iter()
             .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
     {
-        return Err(format!("vault: invalid secret name {name:?}"));
+        return Err(format!("vault: invalid secret name {}", shown_name(name)));
     }
     Ok(())
 }

@@ -157,6 +157,7 @@ fn set_secret_at(
             return Err(format!("vault: {name}: encrypted secret exceeds the storage limit"));
         }
         lease_cache::lock(&lease_cache::socket(data_home), &[name])?;
+        let _ = remove_leftover_files(&store.secrets);
         return atomic_write(&store.secrets, &secret_filename(name), &ciphertext);
     }
 
@@ -168,6 +169,7 @@ fn set_secret_at(
     if passphrase.expose_secret() != confirmation.expose_secret() {
         return Err("vault: master passphrases do not match".to_owned());
     }
+    let _ = remove_leftover_stages(&data);
     initialize_store(&data, name, value, passphrase)
 }
 
@@ -188,8 +190,14 @@ fn get_secrets_at_with_warning(
 ) -> Result<Vec<String>, String> {
     let data = open_data_home(data_home, false)?
         .ok_or_else(|| "vault: Linux store is not initialized; run vault set NAME".to_owned())?;
-    flock(&data, FlockOperation::LockShared)
-        .map_err(|source| io_error("lock Linux store", source))?;
+    if !lock_unless_busy(&data, FlockOperation::NonBlockingLockShared)? {
+        // Another command is changing the store, or is waiting at its prompt.
+        if let Some(values) = leased_while_busy(&data, data_home, names) {
+            return Ok(values.into_iter().map(|mut value| std::mem::take(&mut *value)).collect());
+        }
+        flock(&data, FlockOperation::LockShared)
+            .map_err(|source| io_error("lock Linux store", source))?;
+    }
     let store = open_store(&data)?
         .ok_or_else(|| "vault: Linux store is not initialized; run vault set NAME".to_owned())?;
     let ciphertexts = names.iter()
@@ -212,6 +220,26 @@ fn get_secrets_at_with_warning(
         None => decrypt_named(&store, names, ciphertexts, prompt)?,
     };
     Ok(values.into_iter().map(|mut value| std::mem::take(&mut *value)).collect())
+}
+
+/// Takes the store's lock, or returns false if another command holds it.
+fn lock_unless_busy(data: &File, operation: FlockOperation) -> Result<bool, String> {
+    match flock(data, operation) {
+        Ok(()) => Ok(true),
+        Err(Errno::WOULDBLOCK) => Ok(false),
+        Err(source) => Err(io_error("lock Linux store", source)),
+    }
+}
+
+/// Leased values, read without the store's lock. Whatever changes a secret revokes its lease first, so a lease that
+/// is still there holds the current value. Anything but a full answer is left to the ordinary way.
+fn leased_while_busy(data: &File, data_home: &Path, names: &[&str]) -> Option<Vec<Zeroizing<String>>> {
+    let store = open_store(data).ok()??;
+    for name in names {
+        statat(&store.secrets, secret_filename(name).as_str(), AtFlags::SYMLINK_NOFOLLOW).ok()?;
+    }
+    retire_legacy_cache(data, &store).ok()?;
+    lease_cache::get(&lease_cache::socket(data_home), names).ok()?
 }
 
 fn decrypt_named(
@@ -253,12 +281,24 @@ pub(crate) fn unlock_named(
     lease_cache::put(&lease_cache::socket(&data_home), names, &values, lease)
 }
 
-pub(crate) fn lock_named(names: &[&str]) -> Result<(), String> {
+pub(crate) fn lock_named(
+    names: &[&str], mut notice: impl FnMut(&str) -> io::Result<()>,
+) -> Result<(), String> {
     for name in names { validate_name(name)?; }
     let home = data_home()?;
     let Some(data) = open_data_home(&home, false)? else { return Ok(()); };
-    flock(&data, FlockOperation::LockExclusive)
-        .map_err(|e| io_error("lock Linux store", e))?;
+    if !lock_unless_busy(&data, FlockOperation::NonBlockingLockExclusive)? {
+        // Revoke now: another command can sit at its prompt for hours. That command may be an unlock, so revoke
+        // again once it has ended.
+        if open_store(&data)?.is_some() {
+            let _ = notice(match lease_cache::lock(&lease_cache::socket(&home), names) {
+                Ok(()) => "leases cleared; waiting for another vault command to end, in case it grants one",
+                Err(_) => "leases not cleared yet; waiting for another vault command to end",
+            });
+        }
+        flock(&data, FlockOperation::LockExclusive)
+            .map_err(|e| io_error("lock Linux store", e))?;
+    }
     let Some(store) = open_store(&data)? else { return Ok(()); };
     lease_cache::lock(&lease_cache::socket(&home), names)?;
     retire_legacy_cache(&data, &store)
@@ -270,8 +310,8 @@ pub(crate) fn named_status(names: &[&str]) -> Result<Vec<(String, UtcTime)>, Str
     for name in names { validate_name(name)?; }
     let home = data_home()?;
     let Some(data) = open_data_home(&home, false)? else { return Ok(Vec::new()); };
-    flock(&data, FlockOperation::LockShared)
-        .map_err(|e| io_error("lock Linux store", e))?;
+    // The daemon's answer is whole by itself. Without another command the lock keeps the store from changing.
+    lock_unless_busy(&data, FlockOperation::NonBlockingLockShared)?;
     let Some(store) = open_store(&data)? else { return Ok(Vec::new()); };
     retire_legacy_cache(&data, &store)
         .map_err(|e| io_error("clear legacy Linux identity cache", e))?;
@@ -288,6 +328,7 @@ fn delete_secret_at(data_home: &Path, name: &str) -> Result<(), String> {
         return Err(format!("vault: {name}: not found"));
     };
     lease_cache::lock(&lease_cache::socket(data_home), &[name])?;
+    let _ = remove_leftover_files(&store.secrets);
     let filename = secret_filename(name);
     match unlinkat(&store.secrets, filename.as_str(), AtFlags::empty()) {
         Ok(()) => fsync(&store.secrets).map_err(|source| io_error("sync secrets directory", source)),
@@ -312,8 +353,9 @@ fn purge_secrets_at(data_home: &Path) -> Result<usize, String> {
     };
     flock(&data, FlockOperation::LockExclusive)
         .map_err(|source| io_error("lock Linux store", source))?;
+    let stages = remove_leftover_stages(&data);
     let Some(store) = open_store(&data)? else {
-        return Ok(0);
+        return stages.map(|()| 0);
     };
     lease_cache::lock(&lease_cache::socket(data_home), &[])?;
     let names = managed_names(&store.secrets, true)?;
@@ -325,7 +367,10 @@ fn purge_secrets_at(data_home: &Path) -> Result<usize, String> {
             Err(source) => return Err(io_error(&format!("remove secret {name}"), source)),
         }
     }
+    // The secrets are gone for good first, whatever becomes of the leftovers.
+    let files = remove_leftover_files(&store.secrets);
     fsync(&store.secrets).map_err(|source| io_error("sync secrets directory", source))?;
+    files.and(stages)?;
     Ok(removed)
 }
 
@@ -994,6 +1039,33 @@ fn validate_filename(filename: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether vault chose the name for a file or directory that it renames once it is complete.
+fn is_temporary(name: &CString, prefix: &str) -> bool {
+    name.to_str().ok().and_then(|name| name.strip_prefix(prefix)?.split_once('-')).is_some_and(|(process, count)| {
+        [process, count].iter().all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+    })
+}
+
+/// Removes the encrypted values that commands left when they were killed. Only the holder of the exclusive lock may
+/// call this and the next one: whatever is there then belongs to nobody.
+fn remove_leftover_files(secrets: &File) -> Result<(), String> {
+    for name in directory_names(secrets)?.iter().filter(|name| is_temporary(name, TEMP_PREFIX)) {
+        if !statat(secrets, name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode).is_file()) {
+            continue;
+        }
+        unlinkat(secrets, name, AtFlags::empty()).map_err(|source| io_error("remove an unfinished file", source))?;
+    }
+    Ok(())
+}
+
+/// Removes stores that were never finished.
+fn remove_leftover_stages(data: &File) -> Result<(), String> {
+    for name in directory_names(data)?.iter().filter(|name| is_temporary(name, INIT_PREFIX)) {
+        remove_staging_directory(data, name.to_str().expect("an ASCII name"))?;
+    }
+    Ok(())
+}
+
 fn secret_filename(name: &str) -> String {
     format!("{name}.age")
 }
@@ -1113,6 +1185,41 @@ mod tests {
         fs::set_permissions(&public_data_home, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(open_data_home(&public_data_home, false).unwrap().is_some());
         assert_eq!(fs::metadata(public_data_home).unwrap().permissions().mode() & 0o777, 0o755);
+    }
+
+    #[test]
+    fn set_rm_and_purge_remove_what_killed_commands_left() {
+        let temp = TestDir::new();
+        let secrets = temp.path().join(STORE_NAME).join(SECRETS_NAME);
+        let stage = temp.path().join(".vault-init-7-0");
+        let leave_stage = || {
+            fs::create_dir_all(stage.join(SECRETS_NAME)).unwrap();
+            for dir in [stage.join(SECRETS_NAME), stage.clone()] {
+                fs::set_permissions(dir, fs::Permissions::from_mode(PRIVATE_DIRECTORY_MODE)).unwrap();
+            }
+            fs::write(stage.join(IDENTITY_NAME), b"synthetic").unwrap();
+            fs::write(stage.join(SECRETS_NAME).join("A.age"), b"synthetic").unwrap();
+        };
+        leave_stage();
+        initialize(temp.path());
+        assert!(!stage.exists());
+
+        // As many as one process number can have: a container that always gives vault the same one ran out of names.
+        let leave_files = || for n in 0..32 {
+            fs::write(secrets.join(format!(".tmp-{}-{n}", std::process::id())), b"synthetic").unwrap();
+        };
+        let left = || fs::read_dir(&secrets).unwrap()
+            .filter(|entry| entry.as_ref().unwrap().file_name().to_string_lossy().starts_with(".tmp-")).count();
+        leave_files();
+        set_secret_at(temp.path(), "TOKEN", b"second", &mut unlock_master("a passphrase with spaces")).unwrap();
+        assert_eq!(left(), 0);
+        leave_files();
+        delete_secret_at(temp.path(), "TOKEN").unwrap();
+        assert_eq!(left(), 0);
+        leave_files();
+        leave_stage();
+        purge_secrets_at(temp.path()).unwrap();
+        assert_eq!((left(), stage.exists()), (0, false));
     }
 
     #[test]

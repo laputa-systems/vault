@@ -772,6 +772,25 @@ mod unix_pty {
         (read.finish(), change.finish())
     }
 
+    // Cleanup on panic as well as success; no real store or credentials are used.
+    #[cfg(target_os = "linux")]
+    struct Revoke<'a>(&'a TestDataHome);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for Revoke<'_> {
+        fn drop(&mut self) {
+            if let Ok(mut child) = launch_headless(self.0.path(), &["lock"], Stdio::null()) {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < deadline {
+                    if matches!(child.try_wait(), Ok(Some(_))) { return; }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
     #[cfg(target_os = "linux")]
     fn headless(home: &TestDataHome, args: &[&str]) -> std::process::Output {
         TestChild(Some(launch_headless(home.path(), args, Stdio::null()).unwrap())).finish()
@@ -803,6 +822,21 @@ mod unix_pty {
         }
     }
 
+    /// The process that serves this disposable store's leases.
+    #[cfg(target_os = "linux")]
+    fn lease_daemon(home: &TestDataHome) -> c_int {
+        use std::os::fd::AsRawFd;
+        let stream = std::os::unix::net::UnixStream::connect(home.path().join("vault/leases.sock")).unwrap();
+        let mut peer = libc::ucred { pid: 0, uid: 0, gid: 0 };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: valid writable buffer for this test's own connected socket.
+        assert_eq!(unsafe { libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET,
+            libc::SO_PEERCRED, (&mut peer as *mut libc::ucred).cast(), &mut len) }, 0);
+        assert!(peer.pid > 1 && peer.pid != std::process::id() as libc::pid_t);
+        assert_eq!(peer.uid, unsafe { libc::geteuid() });
+        peer.pid
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn named_lease_lifecycle_is_fully_headless() {
@@ -818,21 +852,6 @@ mod unix_pty {
             assert!(!out.status.success());
             assert!(out.stdout.is_empty(), "denied request returned data or launched its child");
         };
-        // Cleanup on panic as well as success; no real store or credentials are used.
-        struct Revoke<'a>(&'a TestDataHome);
-        impl Drop for Revoke<'_> {
-            fn drop(&mut self) {
-                if let Ok(mut child) = launch_headless(self.0.path(), &["lock"], Stdio::null()) {
-                    let deadline = Instant::now() + Duration::from_secs(10);
-                    while Instant::now() < deadline {
-                        if matches!(child.try_wait(), Ok(Some(_))) { return; }
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-            }
-        }
         let _revoke = Revoke(&home);
 
         success(authenticated(&home, &["isset", "A"], Some(b"value-a"), &[
@@ -925,18 +944,7 @@ mod unix_pty {
         assert_eq!(success(run(&["get", "A"])), "recreated\n");
         // Exercise daemon shutdown and stale socket restart without any real
         // credentials or process outside this disposable store.
-        let socket = home.path().join("vault/leases.sock");
-        let stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
-        use std::os::fd::AsRawFd;
-        let mut peer = libc::ucred { pid: 0, uid: 0, gid: 0 };
-        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        // SAFETY: valid writable buffer for this test's own connected socket.
-        assert_eq!(unsafe { libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET,
-            libc::SO_PEERCRED, (&mut peer as *mut libc::ucred).cast(), &mut len) }, 0);
-        assert!(peer.pid > 1 && peer.pid != std::process::id() as libc::pid_t);
-        assert_eq!(peer.uid, unsafe { libc::geteuid() });
-        assert_eq!(unsafe { kill(peer.pid, libc::SIGKILL) }, 0);
-        drop(stream);
+        assert_eq!(unsafe { kill(lease_daemon(&home), libc::SIGKILL) }, 0);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if run(&["status"]).status.code() == Some(1) { break; }
@@ -1023,6 +1031,155 @@ mod unix_pty {
             success(run(&["purge"]));
         }
         eprintln!("vault concurrent named lifecycle: 3 rounds passed");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_command_left_at_its_prompt_stops_neither_lock_nor_leased_reads() {
+        let home = TestDataHome::new().unwrap();
+        let passphrase = "synthetic test master passphrase";
+        let login = "Master passphrase: ";
+        let auth = [(login, passphrase)];
+        seed_store_with_cheap_passphrase(&home, passphrase);
+        for name in ["A", "B"] {
+            assert!(authenticated(&home, &["isset", name], Some(b"value"), &auth).status.success());
+        }
+        let _revoke = Revoke(&home);
+        for (args, input) in [
+            (&["get", "B"][..], None), (&["isset", "B"], Some(b"value".as_slice())), (&["unlock", "B", "--for", "1h"], None),
+        ] {
+            assert!(authenticated(&home, &["unlock", "A", "--for", "1h"], None, &auth).status.success());
+            let mut waiting = PendingAuth::start(&home, args, input, open_pty().unwrap());
+            waiting.observe(login);
+            assert_eq!(headless(&home, &["get", "A"]).stdout, b"value\n", "{args:?}");
+            assert!(headless(&home, &["status", "A"]).status.success(), "{args:?}");
+            let mut lock = launch_headless(home.path(), &["lock"], Stdio::null()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while headless(&home, &["status"]).status.code() != Some(1) {
+                assert!(Instant::now() < deadline, "{args:?} kept lock from revoking");
+                thread::sleep(Duration::from_millis(10));
+            }
+            // What the other command grants after that is revoked too, before lock reports success.
+            assert!(lock.try_wait().unwrap().is_none());
+            waiting.answer(passphrase);
+            assert!(waiting.finish(&auth).status.success());
+            assert!(lock.wait().unwrap().success());
+            assert_eq!(headless(&home, &["status"]).status.code(), Some(1), "{args:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_client_that_comes_as_the_idle_daemon_ends_is_answered() {
+        let home = TestDataHome::new().unwrap();
+        let passphrase = "synthetic test master passphrase";
+        let auth = [("Master passphrase: ", passphrase)];
+        seed_store_with_cheap_passphrase(&home, passphrase);
+        assert!(authenticated(&home, &["isset", "A"], Some(b"value"), &auth).status.success());
+        assert!(authenticated(&home, &["unlock", "A", "--for", "1h"], None, &auth).status.success());
+        let _revoke = Revoke(&home);
+        let daemon = lease_daemon(&home);
+        assert!(headless(&home, &["lock"]).status.success());
+        // Held still, the daemon wakes to a client that waits and an idle time that has run out.
+        assert_eq!(unsafe { kill(daemon, libc::SIGSTOP) }, 0);
+        let status = TestChild(Some(launch_headless(home.path(), &["status"], Stdio::null()).unwrap()));
+        thread::sleep(Duration::from_millis(3200));
+        assert_eq!(unsafe { kill(daemon, libc::SIGCONT) }, 0);
+        let status = status.finish();
+        assert_eq!((status.status.code(), status.stdout.as_slice()), (Some(1), b"locked\n".as_slice()),
+            "{}", String::from_utf8_lossy(&status.stderr));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_lease_daemon_keeps_nothing_that_its_caller_had_open() {
+        let home = TestDataHome::new().unwrap();
+        let passphrase = "synthetic test master passphrase";
+        let auth = [("Master passphrase: ", passphrase)];
+        seed_store_with_cheap_passphrase(&home, passphrase);
+        assert!(authenticated(&home, &["isset", "A"], Some(b"value"), &auth).status.success());
+        let _revoke = Revoke(&home);
+        // What a script has with "exec 9>job.lock; flock 9": a locked file that every program it starts inherits.
+        let path = home.path().join("job.lock");
+        let file = File::create(&path).unwrap();
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        rustix::io::fcntl_setfd(&file, rustix::io::FdFlags::empty()).unwrap();
+        assert!(authenticated(&home, &["unlock", "A", "--for", "1h"], None, &auth).status.success());
+        drop(file);
+        let next_job = File::open(&path).unwrap();
+        // Programs that other tests start just now may have it for a moment, too.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while rustix::fs::flock(&next_job, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err() {
+            assert!(Instant::now() < deadline, "the daemon holds its caller's lock");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(headless(&home, &["get", "A"]).stdout, b"value\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_control_key_in_a_typed_value_stores_nothing() {
+        let home = TestDataHome::new().unwrap();
+        // Ctrl-U to start again, Ctrl-H, Ctrl-D to end, and the left arrow. A tab may belong to a value.
+        for (keys, refused) in [
+            (&b"wrong\x15right\n"[..], true), (b"ax\x08b\n", true), (b"abc\x04\n", true), (b"ab\x1b[D\n", true),
+            (b"a\tb\x7f\n", false),
+        ] {
+            let (mut master, slave) = open_pty().unwrap();
+            let stdin = Stdio::from(slave.try_clone().unwrap());
+            let set = TestChild(Some(launch_with_controlling_tty(&slave, home.path(), &["set", "A"], stdin).unwrap()));
+            drop(slave);
+            let (sender, chunks) = mpsc::channel();
+            let reader = thread::spawn({ let master = master.try_clone().unwrap(); move || read_terminal_chunks(master, sender) });
+            let mut seen = Vec::new();
+            observe_prompt(&master, &chunks, &mut seen, "Enter value for A: ", true).unwrap();
+            master.write_all(keys).unwrap();
+            if !refused {
+                // It goes on to the passphrase, and ends there.
+                observe_prompt(&master, &chunks, &mut seen, "Create master passphrase: ", true).unwrap();
+                master.write_all(b"\x03").unwrap();
+            }
+            let status = set.finish().status;
+            drop(master);
+            let seen = finish_terminal_output(chunks, seen).unwrap();
+            reader.join().unwrap();
+            assert_eq!(status.code(), Some(1), "{keys:?}");
+            assert_eq!(String::from_utf8_lossy(&seen).contains("nothing stored"), refused, "{keys:?}");
+            assert!(!home.path().join("vault").exists());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_running_command_gets_the_signals_sent_to_vault_and_vault_waits_for_it() {
+        let home = TestDataHome::new().unwrap();
+        // A command that ends in its own time, with a status that tells which signal it got.
+        let script = "for s in 1 2 3 15; do trap \"sleep 0.2; echo ended; exit $((s + 40))\" $s; done; \
+            echo ready; for i in $(seq 100); do sleep 0.05; done; echo not reached";
+        for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM] {
+            let mut child = launch_headless(home.path(), &["--", "sh", "-c", script], Stdio::null()).unwrap();
+            let mut output = child.stdout.take().unwrap();
+            let mut ready = [0; 6];
+            output.read_exact(&mut ready).unwrap();
+            assert_eq!(unsafe { kill(child.id() as c_int, signal) }, 0);
+            let mut rest = String::new();
+            let status = child.wait().unwrap();
+            output.read_to_string(&mut rest).unwrap();
+            assert_eq!((status.code(), rest.as_str()), (Some(40 + signal), "ended\n"));
+        }
+
+        // Ctrl-C at the terminal reaches the command once, and vault doesn't leave before it.
+        let (mut master, slave) = open_pty().unwrap();
+        let script = "trap 'n=$((n + 1))' 2; echo ready; for i in 1 2 3 4 5 6; do sleep 0.05; done; echo $n; exit 9";
+        let mut child = launch_with_controlling_tty(&slave, home.path(), &["--", "sh", "-c", script], Stdio::null()).unwrap();
+        let mut output = child.stdout.take().unwrap();
+        let mut ready = [0; 6];
+        output.read_exact(&mut ready).unwrap();
+        master.write_all(b"\x03").unwrap();
+        let status = child.wait().unwrap();
+        let mut rest = String::new();
+        output.read_to_string(&mut rest).unwrap();
+        assert_eq!((status.code(), rest.as_str()), (Some(9), "1\n"));
     }
 
     #[cfg(target_os = "linux")]

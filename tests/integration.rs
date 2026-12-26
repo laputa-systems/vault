@@ -247,6 +247,45 @@ fn exec_spawn_failure_is_reported_without_environment_values() {
     assert!(!stderr.contains("do-not-print"), "stderr: {stderr}");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_value_in_a_misread_assignment_is_not_repeated_in_the_error() {
+    for args in [
+        &["DB=postgres://user:do-not-print@host/?a=b", "--", "true"][..],
+        &["=do-not-print", "--", "true"],
+        &["set", "DB=do-not-print"],
+        &["get", "DB=do-not-print"],
+        &["rm", "DB=do-not-print"],
+        &["unlock", "DB=do-not-print", "--for", "1h"],
+        &["lock", "DB=do-not-print"],
+        &["status", "DB=do-not-print"],
+        &["unlock", "DB=do-not-print*", "--for", "1h"],
+    ] {
+        let out = vault(args).unwrap();
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("secret name"), "{args:?}: {stderr}");
+        assert!(!stderr.contains("do-not-print"), "{args:?}: {stderr}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_command_gets_arguments_that_are_not_text_and_names_must_be_text() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let run = |args: &[&[u8]]| {
+        Command::new(env!("CARGO_BIN_EXE_vault")).args(args.iter().map(|arg| OsStr::from_bytes(arg))).output().unwrap()
+    };
+    let out = run(&[b"A=b", b"--", b"printf", b"%s", b"caf\xe9"]);
+    assert_eq!((out.status.code(), out.stdout.as_slice()), (Some(0), b"caf\xe9".as_slice()));
+    for args in [&[b"A=do-not-print\xe9".as_slice(), b"--", b"true"][..], &[b"get", b"do-not-print\xe9"], &[b"\xe9"]] {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("do-not-print"));
+    }
+}
+
 fn bounded_filesystem_command(mut command: Command) -> std::process::Output {
     use std::time::{Duration, Instant};
     struct ChildGuard(Option<std::process::Child>);

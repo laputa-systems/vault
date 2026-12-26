@@ -188,6 +188,10 @@ fn expect_ok(stream: &mut UnixStream) -> io::Result<()> {
 }
 
 pub(crate) fn get(path: &Path, names: &[&str]) -> Result<Option<Vec<Zeroizing<String>>>, String> {
+    if names.len() > MAX_NAMES {
+        // More than a request holds, and more than can be leased. The passphrase can still give them.
+        return Ok(None);
+    }
     let result = (|| -> io::Result<_> {
         let Some(mut stream) = connect(path)? else { return Ok(None) };
         request(&mut stream, GET, names)?;
@@ -282,6 +286,14 @@ fn expire_at(entries: &mut Entries, now: UtcTime, monotonic: Duration) {
     entries.retain(|(_, entry)| now < entry.deadline && monotonic < entry.monotonic);
 }
 
+/// Whether the client, which has sent all of its request, is still there for the reply.
+fn still_waiting(stream: &mut UnixStream) -> io::Result<bool> {
+    stream.set_nonblocking(true)?;
+    let more = stream.read(&mut [0]);
+    stream.set_nonblocking(false)?;
+    Ok(more.is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock))
+}
+
 fn handle(stream: &mut UnixStream, entries: &mut Entries) -> io::Result<()> {
     timeouts(stream)?;
     let op = read_u8(stream)?;
@@ -313,17 +325,25 @@ fn handle(stream: &mut UnixStream, entries: &mut Entries) -> io::Result<()> {
             if entries.iter().filter(|(name, _)| !names.contains(name)).count() + names.len() > MAX_NAMES {
                 return stream.write_all(&[REJECT]);
             }
+            // A client that has gone has told its user that the unlock failed.
+            if !still_waiting(stream)? {
+                return Ok(());
+            }
             let deadline = clock()?.lease_deadline(lease);
             let monotonic = suspend_elapsed()?
                 .checked_add(Duration::from_secs(lease.as_secs()))
                 .ok_or_else(invalid)?;
             entries.retain(|(name, _)| !names.contains(name));
-            for (name, value) in names.into_iter().zip(values) {
-                entries.push((name, Entry { value, deadline, monotonic }));
+            for (name, value) in names.iter().zip(values) {
+                entries.push((name.clone(), Entry { value, deadline, monotonic }));
             }
             entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-            stream.write_all(&[OK])?;
-            stream.write_all(&deadline.unix_seconds().to_be_bytes())?;
+            let told = stream.write_all(&[OK]).and_then(|()| stream.write_all(&deadline.unix_seconds().to_be_bytes()));
+            if told.is_err() {
+                // It went after the check above, and has told its user the same.
+                entries.retain(|(name, _)| !names.contains(name));
+            }
+            return told;
         }
         LOCK => {
             if names.is_empty() {
@@ -351,6 +371,15 @@ unsafe extern "C" {
     fn setsid() -> i32;
 }
 
+/// The daemon outlives its caller by days, so it keeps none of what that had open or locked, nor its directory. A
+/// kernel before 5.9 can't close the files in one call, and then they stay open.
+#[cfg(target_os = "linux")]
+fn leave_caller() -> io::Result<()> {
+    // SAFETY: nothing here owns a descriptor above standard error yet.
+    unsafe { libc::syscall(libc::SYS_close_range, 3 as libc::c_uint, libc::c_uint::MAX, 0 as libc::c_uint); }
+    std::env::set_current_dir("/")
+}
+
 pub(crate) fn run(path: &Path) -> Result<(), String> {
     let result = (|| -> io::Result<()> {
         let parent = path.parent().ok_or_else(invalid)?;
@@ -371,6 +400,10 @@ pub(crate) fn run(path: &Path) -> Result<(), String> {
                 0 as libc::c_ulong, 0 as libc::c_ulong) } == -1 {
                 return Err(io::Error::last_os_error());
             }
+            leave_caller()?;
+            // The socket is private from the start: a client may look at it without the store's lock.
+            // SAFETY: umask has no pointer arguments and cannot fail.
+            unsafe { libc::umask(0o177); }
         }
         let listener = UnixListener::bind(path)?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
@@ -382,15 +415,15 @@ pub(crate) fn run(path: &Path) -> Result<(), String> {
             if !entries.is_empty() {
                 idle_since = Instant::now();
             }
-            if entries.is_empty() && idle_since.elapsed() >= START_GRACE {
-                // Leave the inert socket for the next exclusive-lock startup to remove.
-                return Ok(());
-            }
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     let _ = handle(&mut stream, &mut entries);
                     idle_since = Instant::now();
                 }
+                // Only with nobody waiting, or the client that just connected would lose its answer. The inert
+                // socket is left for the next exclusive-lock startup to remove.
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock
+                    && entries.is_empty() && idle_since.elapsed() >= START_GRACE => return Ok(()),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(25)),
                 Err(e) => return Err(e),
             }
@@ -438,6 +471,31 @@ mod tests {
         assert!(entries.is_empty());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_daemon_keeps_neither_files_nor_directory_of_its_caller() {
+        use std::os::fd::AsRawFd;
+        let file = fs::File::open("/dev/null").unwrap();
+        assert_ne!(std::env::current_dir().unwrap(), Path::new("/"));
+        // SAFETY: the child has one thread and makes only system calls before it ends.
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0);
+        if child == 0 {
+            let left = leave_caller().is_ok();
+            let mut directory = [0_u8; 2];
+            // SAFETY: the buffer holds "/" and its end, and a longer path is refused.
+            unsafe {
+                let at_root = !libc::getcwd(directory.as_mut_ptr().cast(), directory.len()).is_null();
+                let closed = libc::fcntl(file.as_raw_fd(), libc::F_GETFD) == -1;
+                libc::_exit(if left && at_root && closed { 0 } else { 1 });
+            }
+        }
+        let mut status = 0;
+        // SAFETY: the child is this test's own.
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+        assert_eq!(status, 0);
+    }
+
     #[test]
     fn protocol_rejects_invalid_bounds_before_reading_payload() {
         let mut entries = Entries::new();
@@ -454,6 +512,41 @@ mod tests {
         write_u32(&mut client, MAX_SECRET_BYTES + 1).unwrap();
         client.shutdown(std::net::Shutdown::Write).unwrap();
         assert_eq!(handle(&mut server, &mut entries).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn more_names_than_can_be_leased_are_a_miss() {
+        let path = std::env::temp_dir().join(format!("vault-lease-names-{}.sock", std::process::id()));
+        let _listener = UnixListener::bind(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let result = get(&path, &["A"; MAX_NAMES + 1]);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(result.unwrap(), None);
+    }
+
+    #[test]
+    fn an_unlock_whose_client_gave_up_grants_nothing() {
+        let mut entries = Entries::new();
+        for gone in [false, true] {
+            let (mut client, mut server) = UnixStream::pair().unwrap();
+            request(&mut client, PUT, &["A"]).unwrap();
+            client.write_all(&60u64.to_be_bytes()).unwrap();
+            write_blob(&mut client, b"synthetic").unwrap();
+            let client = (!gone).then_some(client);
+            entries.clear();
+            let _ = handle(&mut server, &mut entries);
+            assert_eq!(find_entry(&entries, "A").is_none(), gone);
+            drop(client);
+        }
+        // Still there when the daemon looks, but not to be told.
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        request(&mut client, PUT, &["A"]).unwrap();
+        client.write_all(&60u64.to_be_bytes()).unwrap();
+        write_blob(&mut client, b"synthetic").unwrap();
+        server.shutdown(std::net::Shutdown::Write).unwrap();
+        entries.clear();
+        assert!(handle(&mut server, &mut entries).is_err());
         assert!(entries.is_empty());
     }
 
