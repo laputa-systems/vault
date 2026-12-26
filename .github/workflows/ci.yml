@@ -54,12 +54,12 @@ jobs:
           tags: vault-builder:${{ matrix.target }}
           cache-from: type=gha,scope=vault-${{ matrix.target }}
       - name: Install pinned kache
-        uses: laputa-systems/buildlib/setup@v0.16.1
+        uses: laputa-systems/buildlib/setup@v0.17.0
         with:
           tools: kache
           lock: .github/tools.lock.json
       - id: repomod-kache
-        uses: laputa-systems/buildlib/kache-restore@v0.16.1
+        uses: laputa-systems/buildlib/kache-restore@v0.17.0
         with:
           target: native-${{ matrix.target }}
       - name: Lint in image
@@ -75,7 +75,7 @@ jobs:
           IMAGE: vault-builder:${{ matrix.target }}
           RELEASE_TARGET: ${{ matrix.target }}
         run: make dist-ci
-      - uses: laputa-systems/buildlib/kache-save@v0.16.1
+      - uses: laputa-systems/buildlib/kache-save@v0.17.0
         with:
           key: ${{ steps.repomod-kache.outputs.key }}
           cache-hit: ${{ steps.repomod-kache.outputs.cache-hit }}
