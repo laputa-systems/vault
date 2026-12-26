@@ -247,6 +247,28 @@ fn exec_spawn_failure_is_reported_without_environment_values() {
     assert!(!stderr.contains("do-not-print"), "stderr: {stderr}");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_value_in_a_misread_assignment_is_not_repeated_in_the_error() {
+    for args in [
+        &["DB=postgres://user:do-not-print@host/?a=b", "--", "true"][..],
+        &["=do-not-print", "--", "true"],
+        &["set", "DB=do-not-print"],
+        &["get", "DB=do-not-print"],
+        &["rm", "DB=do-not-print"],
+        &["unlock", "DB=do-not-print", "--for", "1h"],
+        &["lock", "DB=do-not-print"],
+        &["status", "DB=do-not-print"],
+        &["unlock", "DB=do-not-print*", "--for", "1h"],
+    ] {
+        let out = vault(args).unwrap();
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("secret name"), "{args:?}: {stderr}");
+        assert!(!stderr.contains("do-not-print"), "{args:?}: {stderr}");
+    }
+}
+
 fn bounded_filesystem_command(mut command: Command) -> std::process::Output {
     use std::time::{Duration, Instant};
     struct ChildGuard(Option<std::process::Child>);

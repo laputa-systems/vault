@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use age::secrecy::SecretString;
 use zeroize::{Zeroize, Zeroizing};
 use crate::cache::{LEASE_DURATION_FORMS, LeaseDuration, LeaseDurationError, MAX_LEASE, UtcTime};
-use crate::store::MAX_SECRET_BYTES;
+use crate::store::{MAX_SECRET_BYTES, shown_name};
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -499,7 +499,7 @@ fn validate_lease_names(args: &[String]) -> Result<Vec<&str>, CliError> {
     for name in args {
         if name.is_empty() || name.starts_with('-') || name.contains(['*', '?', '[', ']']) ||
             name.chars().any(char::is_control) || names.contains(&name.as_str()) {
-            return Err(CliError::InvalidInput(format!("vault: expected a distinct literal secret name, got {name:?}")));
+            return Err(CliError::InvalidInput(format!("vault: expected a distinct literal secret name, got {}", shown_name(name))));
         }
         names.push(name.as_str());
     }
