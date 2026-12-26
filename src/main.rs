@@ -815,6 +815,13 @@ fn read_secret(name: &str, silent: bool) -> Result<String, CliError> {
             value.zeroize();
             return Err(CliError::Interrupted(signal));
         }
+        // The terminal hands over keys such as Ctrl-U, Ctrl-D and the arrows as they are, and no one sees that here.
+        if let Some(key) = value.bytes().find(|byte| byte.is_ascii_control() && *byte != b'\t') {
+            value.zeroize();
+            return Err(CliError::InvalidInput(format!(
+                "vault: {name}: nothing stored: a control key (byte 0x{key:02x}) is in the typed value; to store one, pipe the value in"
+            )));
+        }
         Ok(value)
     } else {
         read_limited_utf8(stdin.lock(), MAX_SECRET_BYTES)

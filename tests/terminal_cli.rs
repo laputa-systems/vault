@@ -1119,6 +1119,39 @@ mod unix_pty {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_control_key_in_a_typed_value_stores_nothing() {
+        let home = TestDataHome::new().unwrap();
+        // Ctrl-U to start again, Ctrl-H, Ctrl-D to end, and the left arrow. A tab may belong to a value.
+        for (keys, refused) in [
+            (&b"wrong\x15right\n"[..], true), (b"ax\x08b\n", true), (b"abc\x04\n", true), (b"ab\x1b[D\n", true),
+            (b"a\tb\x7f\n", false),
+        ] {
+            let (mut master, slave) = open_pty().unwrap();
+            let stdin = Stdio::from(slave.try_clone().unwrap());
+            let set = TestChild(Some(launch_with_controlling_tty(&slave, home.path(), &["set", "A"], stdin).unwrap()));
+            drop(slave);
+            let (sender, chunks) = mpsc::channel();
+            let reader = thread::spawn({ let master = master.try_clone().unwrap(); move || read_terminal_chunks(master, sender) });
+            let mut seen = Vec::new();
+            observe_prompt(&master, &chunks, &mut seen, "Enter value for A: ", true).unwrap();
+            master.write_all(keys).unwrap();
+            if !refused {
+                // It goes on to the passphrase, and ends there.
+                observe_prompt(&master, &chunks, &mut seen, "Create master passphrase: ", true).unwrap();
+                master.write_all(b"\x03").unwrap();
+            }
+            let status = set.finish().status;
+            drop(master);
+            let seen = finish_terminal_output(chunks, seen).unwrap();
+            reader.join().unwrap();
+            assert_eq!(status.code(), Some(1), "{keys:?}");
+            assert_eq!(String::from_utf8_lossy(&seen).contains("nothing stored"), refused, "{keys:?}");
+            assert!(!home.path().join("vault").exists());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn a_running_command_gets_the_signals_sent_to_vault_and_vault_waits_for_it() {
         let home = TestDataHome::new().unwrap();
         // A command that ends in its own time, with a status that tells which signal it got.
