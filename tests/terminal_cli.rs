@@ -1092,6 +1092,33 @@ mod unix_pty {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn the_lease_daemon_keeps_nothing_that_its_caller_had_open() {
+        let home = TestDataHome::new().unwrap();
+        let passphrase = "synthetic test master passphrase";
+        let auth = [("Master passphrase: ", passphrase)];
+        seed_store_with_cheap_passphrase(&home, passphrase);
+        assert!(authenticated(&home, &["isset", "A"], Some(b"value"), &auth).status.success());
+        let _revoke = Revoke(&home);
+        // What a script has with "exec 9>job.lock; flock 9": a locked file that every program it starts inherits.
+        let path = home.path().join("job.lock");
+        let file = File::create(&path).unwrap();
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        rustix::io::fcntl_setfd(&file, rustix::io::FdFlags::empty()).unwrap();
+        assert!(authenticated(&home, &["unlock", "A", "--for", "1h"], None, &auth).status.success());
+        drop(file);
+        let next_job = File::open(&path).unwrap();
+        // Programs that other tests start just now may have it for a moment, too.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while rustix::fs::flock(&next_job, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err() {
+            assert!(Instant::now() < deadline, "the daemon holds its caller's lock");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(headless(&home, &["get", "A"]).stdout, b"value\n");
+        assert_eq!(std::fs::read_link(format!("/proc/{}/cwd", lease_daemon(&home))).unwrap(), std::path::Path::new("/"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn a_running_command_gets_the_signals_sent_to_vault_and_vault_waits_for_it() {
         let home = TestDataHome::new().unwrap();
         // A command that ends in its own time, with a status that tells which signal it got.

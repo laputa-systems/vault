@@ -383,6 +383,11 @@ pub(crate) fn run(path: &Path) -> Result<(), String> {
                 0 as libc::c_ulong, 0 as libc::c_ulong) } == -1 {
                 return Err(io::Error::last_os_error());
             }
+            // The daemon outlives its caller by days, so it keeps none of what that had open or locked, nor its
+            // directory. A kernel before 5.9 can't do the first in one call, and then they stay open.
+            // SAFETY: nothing here owns a descriptor above standard error yet.
+            unsafe { libc::syscall(libc::SYS_close_range, 3 as libc::c_uint, libc::c_uint::MAX, 0 as libc::c_uint); }
+            std::env::set_current_dir("/")?;
             // The socket is private from the start: a client may look at it without the store's lock.
             // SAFETY: umask has no pointer arguments and cannot fail.
             unsafe { libc::umask(0o177); }
