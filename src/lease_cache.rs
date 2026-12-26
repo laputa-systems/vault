@@ -188,6 +188,10 @@ fn expect_ok(stream: &mut UnixStream) -> io::Result<()> {
 }
 
 pub(crate) fn get(path: &Path, names: &[&str]) -> Result<Option<Vec<Zeroizing<String>>>, String> {
+    if names.len() > MAX_NAMES {
+        // More than a request holds, and more than can be leased. The passphrase can still give them.
+        return Ok(None);
+    }
     let result = (|| -> io::Result<_> {
         let Some(mut stream) = connect(path)? else { return Ok(None) };
         request(&mut stream, GET, names)?;
@@ -475,6 +479,16 @@ mod tests {
         client.shutdown(std::net::Shutdown::Write).unwrap();
         assert_eq!(handle(&mut server, &mut entries).unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn more_names_than_can_be_leased_are_a_miss() {
+        let path = std::env::temp_dir().join(format!("vault-lease-names-{}.sock", std::process::id()));
+        let _listener = UnixListener::bind(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let result = get(&path, &["A"; MAX_NAMES + 1]);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(result.unwrap(), None);
     }
 
     #[test]
