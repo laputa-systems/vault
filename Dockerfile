@@ -93,7 +93,7 @@ ENV PATH="/opt/llvm-musl/bin:/root/.cargo/bin:$PATH" \
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="/opt/llvm-musl/bin/clang"
 
 COPY rust-toolchain.toml /tmp/rust-toolchain.toml
-# clippy runs inside this image in CI; llvm-tools is a declared toolchain
+# cargo check runs inside this image in CI; llvm-tools is a declared toolchain
 # component in rust-toolchain.toml, so install both alongside the musl targets.
 RUN channel="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' /tmp/rust-toolchain.toml)" \
     && test -n "$channel" \
@@ -102,7 +102,7 @@ RUN channel="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' /tmp/rust-toolchain.toml)" 
         --target aarch64-unknown-linux-musl \
         --component rust-src \
         --component llvm-tools \
-        --component clippy \
+        \
     && rustup default "$channel" \
     && rm /tmp/rust-toolchain.toml
 

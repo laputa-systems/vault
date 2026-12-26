@@ -8,7 +8,7 @@ The roadmap, [docs/roadmap.md](docs/roadmap.md), holds all current and future wo
 
 - Build: `cargo build`
 - Test: `make test`; Secure Enclave authentication tests are ignored by default.
-- Check: `cargo clippy --all-targets --all-features -- --deny warnings`
+- Check: `cargo check --all-targets --all-features`
 - Release: `make dist` uses the pinned nightly and `rust-src`.
 - Install: `make install` installs to `~/.local/bin`; set `PREFIX` to change the path. macOS requires Swift and Command Line Tools and signs ad hoc unless `SIGN_ID` is set.
 

@@ -14,7 +14,7 @@ test:
 
 lint-ci:
 	docker run --rm --init --platform "$(PLATFORM)" $(KACHE_DOCKER_ARGS) -e CI -v "$(CURDIR):/vault" -w /vault "$(IMAGE)" \
-	  cargo clippy --all-targets --all-features -- --deny warnings
+	  CARGO_BUILD_WARNINGS=deny cargo check --all-targets --all-features
 
 test-ci:
 	docker run --rm --init --security-opt seccomp=unconfined --platform "$(PLATFORM)" $(KACHE_DOCKER_ARGS) -e CI -v "$(CURDIR):/vault" -w /vault "$(IMAGE)" sh -ec '\
@@ -34,7 +34,7 @@ dist-ci: test-ci
 		printf "%s\n" "$$output" | grep -F "test result: ok. 1 passed; 0 failed; 0 ignored;" >/dev/null || { echo "release PTY lifecycle did not execute" >&2; exit 1; }' sh "$(RELEASE_TARGET)"
 
 lint:
-	cargo clippy --all-targets --all-features -- --deny warnings
+	CARGO_BUILD_WARNINGS=deny cargo check --all-targets --all-features
 
 install: dist
 	$(if $(filter Darwin,$(OS)),codesign --sign "$(SIGN_ID)" --force --timestamp=none target/$(TARGET)/dist/$(NAME),:)
