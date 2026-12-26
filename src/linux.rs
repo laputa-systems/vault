@@ -367,9 +367,10 @@ fn purge_secrets_at(data_home: &Path) -> Result<usize, String> {
             Err(source) => return Err(io_error(&format!("remove secret {name}"), source)),
         }
     }
-    remove_leftover_files(&store.secrets)?;
-    stages?;
+    // The secrets are gone for good first, whatever becomes of the leftovers.
+    let files = remove_leftover_files(&store.secrets);
     fsync(&store.secrets).map_err(|source| io_error("sync secrets directory", source))?;
+    files.and(stages)?;
     Ok(removed)
 }
 
