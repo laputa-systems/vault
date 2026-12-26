@@ -772,6 +772,25 @@ mod unix_pty {
         (read.finish(), change.finish())
     }
 
+    // Cleanup on panic as well as success; no real store or credentials are used.
+    #[cfg(target_os = "linux")]
+    struct Revoke<'a>(&'a TestDataHome);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for Revoke<'_> {
+        fn drop(&mut self) {
+            if let Ok(mut child) = launch_headless(self.0.path(), &["lock"], Stdio::null()) {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < deadline {
+                    if matches!(child.try_wait(), Ok(Some(_))) { return; }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
     #[cfg(target_os = "linux")]
     fn headless(home: &TestDataHome, args: &[&str]) -> std::process::Output {
         TestChild(Some(launch_headless(home.path(), args, Stdio::null()).unwrap())).finish()
@@ -818,21 +837,6 @@ mod unix_pty {
             assert!(!out.status.success());
             assert!(out.stdout.is_empty(), "denied request returned data or launched its child");
         };
-        // Cleanup on panic as well as success; no real store or credentials are used.
-        struct Revoke<'a>(&'a TestDataHome);
-        impl Drop for Revoke<'_> {
-            fn drop(&mut self) {
-                if let Ok(mut child) = launch_headless(self.0.path(), &["lock"], Stdio::null()) {
-                    let deadline = Instant::now() + Duration::from_secs(10);
-                    while Instant::now() < deadline {
-                        if matches!(child.try_wait(), Ok(Some(_))) { return; }
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-            }
-        }
         let _revoke = Revoke(&home);
 
         success(authenticated(&home, &["isset", "A"], Some(b"value-a"), &[
@@ -1023,6 +1027,41 @@ mod unix_pty {
             success(run(&["purge"]));
         }
         eprintln!("vault concurrent named lifecycle: 3 rounds passed");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_command_left_at_its_prompt_stops_neither_lock_nor_leased_reads() {
+        let home = TestDataHome::new().unwrap();
+        let passphrase = "synthetic test master passphrase";
+        let login = "Master passphrase: ";
+        let auth = [(login, passphrase)];
+        seed_store_with_cheap_passphrase(&home, passphrase);
+        for name in ["A", "B"] {
+            assert!(authenticated(&home, &["isset", name], Some(b"value"), &auth).status.success());
+        }
+        let _revoke = Revoke(&home);
+        for (args, input) in [
+            (&["get", "B"][..], None), (&["isset", "B"], Some(b"value".as_slice())), (&["unlock", "B", "--for", "1h"], None),
+        ] {
+            assert!(authenticated(&home, &["unlock", "A", "--for", "1h"], None, &auth).status.success());
+            let mut waiting = PendingAuth::start(&home, args, input, open_pty().unwrap());
+            waiting.observe(login);
+            assert_eq!(headless(&home, &["get", "A"]).stdout, b"value\n", "{args:?}");
+            assert!(headless(&home, &["status", "A"]).status.success(), "{args:?}");
+            let mut lock = launch_headless(home.path(), &["lock"], Stdio::null()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while headless(&home, &["status"]).status.code() != Some(1) {
+                assert!(Instant::now() < deadline, "{args:?} kept lock from revoking");
+                thread::sleep(Duration::from_millis(10));
+            }
+            // What the other command grants after that is revoked too, before lock reports success.
+            assert!(lock.try_wait().unwrap().is_none());
+            waiting.answer(passphrase);
+            assert!(waiting.finish(&auth).status.success());
+            assert!(lock.wait().unwrap().success());
+            assert_eq!(headless(&home, &["status"]).status.code(), Some(1), "{args:?}");
+        }
     }
 
     #[cfg(target_os = "linux")]

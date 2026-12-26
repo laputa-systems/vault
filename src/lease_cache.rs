@@ -383,6 +383,9 @@ pub(crate) fn run(path: &Path) -> Result<(), String> {
                 0 as libc::c_ulong, 0 as libc::c_ulong) } == -1 {
                 return Err(io::Error::last_os_error());
             }
+            // The socket is private from the start: a client may look at it without the store's lock.
+            // SAFETY: umask has no pointer arguments and cannot fail.
+            unsafe { libc::umask(0o177); }
         }
         let listener = UnixListener::bind(path)?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;

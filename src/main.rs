@@ -511,6 +511,9 @@ fn validate_lease_names(args: &[String]) -> Result<Vec<&str>, CliError> {
 
 fn cmd_lock(args: &[String]) -> Result<(), CliError> {
     let names = validate_lease_names(args)?;
+    #[cfg(target_os = "linux")]
+    storage::lock_named(&names, report_identity_cache_warning).map_err(CliError::Storage)?;
+    #[cfg(target_os = "macos")]
     storage::lock_named(&names).map_err(CliError::Storage)?;
     write_stdout(b"leases cleared\n")
 }

@@ -188,8 +188,14 @@ fn get_secrets_at_with_warning(
 ) -> Result<Vec<String>, String> {
     let data = open_data_home(data_home, false)?
         .ok_or_else(|| "vault: Linux store is not initialized; run vault set NAME".to_owned())?;
-    flock(&data, FlockOperation::LockShared)
-        .map_err(|source| io_error("lock Linux store", source))?;
+    if !lock_unless_busy(&data, FlockOperation::NonBlockingLockShared)? {
+        // Another command is changing the store, or is waiting at its prompt.
+        if let Some(values) = leased_while_busy(&data, data_home, names) {
+            return Ok(values.into_iter().map(|mut value| std::mem::take(&mut *value)).collect());
+        }
+        flock(&data, FlockOperation::LockShared)
+            .map_err(|source| io_error("lock Linux store", source))?;
+    }
     let store = open_store(&data)?
         .ok_or_else(|| "vault: Linux store is not initialized; run vault set NAME".to_owned())?;
     let ciphertexts = names.iter()
@@ -212,6 +218,26 @@ fn get_secrets_at_with_warning(
         None => decrypt_named(&store, names, ciphertexts, prompt)?,
     };
     Ok(values.into_iter().map(|mut value| std::mem::take(&mut *value)).collect())
+}
+
+/// Takes the store's lock, or returns false if another command holds it.
+fn lock_unless_busy(data: &File, operation: FlockOperation) -> Result<bool, String> {
+    match flock(data, operation) {
+        Ok(()) => Ok(true),
+        Err(Errno::WOULDBLOCK) => Ok(false),
+        Err(source) => Err(io_error("lock Linux store", source)),
+    }
+}
+
+/// Leased values, read without the store's lock. Whatever changes a secret revokes its lease first, so a lease that
+/// is still there holds the current value. Anything but a full answer is left to the ordinary way.
+fn leased_while_busy(data: &File, data_home: &Path, names: &[&str]) -> Option<Vec<Zeroizing<String>>> {
+    let store = open_store(data).ok()??;
+    for name in names {
+        statat(&store.secrets, secret_filename(name).as_str(), AtFlags::SYMLINK_NOFOLLOW).ok()?;
+    }
+    retire_legacy_cache(data, &store).ok()?;
+    lease_cache::get(&lease_cache::socket(data_home), names).ok()?
 }
 
 fn decrypt_named(
@@ -253,12 +279,24 @@ pub(crate) fn unlock_named(
     lease_cache::put(&lease_cache::socket(&data_home), names, &values, lease)
 }
 
-pub(crate) fn lock_named(names: &[&str]) -> Result<(), String> {
+pub(crate) fn lock_named(
+    names: &[&str], mut notice: impl FnMut(&str) -> io::Result<()>,
+) -> Result<(), String> {
     for name in names { validate_name(name)?; }
     let home = data_home()?;
     let Some(data) = open_data_home(&home, false)? else { return Ok(()); };
-    flock(&data, FlockOperation::LockExclusive)
-        .map_err(|e| io_error("lock Linux store", e))?;
+    if !lock_unless_busy(&data, FlockOperation::NonBlockingLockExclusive)? {
+        // Revoke now: another command can sit at its prompt for hours. That command may be an unlock, so revoke
+        // again once it has ended.
+        if open_store(&data)?.is_some() {
+            let _ = notice(match lease_cache::lock(&lease_cache::socket(&home), names) {
+                Ok(()) => "leases cleared; waiting for another vault command to end, in case it grants one",
+                Err(_) => "leases not cleared yet; waiting for another vault command to end",
+            });
+        }
+        flock(&data, FlockOperation::LockExclusive)
+            .map_err(|e| io_error("lock Linux store", e))?;
+    }
     let Some(store) = open_store(&data)? else { return Ok(()); };
     lease_cache::lock(&lease_cache::socket(&home), names)?;
     retire_legacy_cache(&data, &store)
@@ -270,8 +308,8 @@ pub(crate) fn named_status(names: &[&str]) -> Result<Vec<(String, UtcTime)>, Str
     for name in names { validate_name(name)?; }
     let home = data_home()?;
     let Some(data) = open_data_home(&home, false)? else { return Ok(Vec::new()); };
-    flock(&data, FlockOperation::LockShared)
-        .map_err(|e| io_error("lock Linux store", e))?;
+    // The daemon's answer is whole by itself. Without another command the lock keeps the store from changing.
+    lock_unless_busy(&data, FlockOperation::NonBlockingLockShared)?;
     let Some(store) = open_store(&data)? else { return Ok(Vec::new()); };
     retire_legacy_cache(&data, &store)
         .map_err(|e| io_error("clear legacy Linux identity cache", e))?;
