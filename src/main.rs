@@ -1,4 +1,5 @@
 use rustix::termios::{LocalModes, OptionalActions, Termios, tcgetattr, tcsetattr};
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
@@ -302,7 +303,7 @@ impl CliError {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     match run(&args) {
         Ok(status) => status,
         Err(error @ CliError::Interrupted(_)) => error.exit_code(),
@@ -313,18 +314,25 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(args: &[String]) -> Result<ExitCode, CliError> {
+/// Names and values are text. Only a command and its arguments may hold any bytes, as file names do.
+fn text(args: &[OsString]) -> Result<Vec<String>, CliError> {
+    args.iter().map(|arg| arg.to_str().map(str::to_owned)).collect::<Option<_>>()
+        .ok_or_else(|| CliError::InvalidInput("vault: a name or value is not valid UTF-8".to_owned()))
+}
+
+fn run(args: &[OsString]) -> Result<ExitCode, CliError> {
     if args.is_empty() {
         write_usage()?;
         return Ok(ExitCode::SUCCESS);
     }
 
-    if matches!(args[0].as_str(), "-h" | "--help" | "help") {
+    let first = args[0].to_str().unwrap_or_default();
+    if matches!(first, "-h" | "--help" | "help") {
         write_usage()?;
         return Ok(ExitCode::SUCCESS);
     }
-    if let Some(spec) = COMMANDS.iter().find(|spec| spec.name == args[0]) {
-        let rest = &args[1..];
+    if let Some(spec) = COMMANDS.iter().find(|spec| spec.name == first) {
+        let rest = &text(&args[1..])?[..];
         if spec.arguments != CommandArguments::SecretName && rest.len() == 1 && matches!(rest[0].as_str(), "-h" | "--help") {
             write_command_help(spec)?;
             return Ok(ExitCode::SUCCESS);
@@ -345,14 +353,14 @@ fn run(args: &[String]) -> Result<ExitCode, CliError> {
         }
         return Ok(ExitCode::SUCCESS);
     }
-    if args[0] == lease_cache::DAEMON_ARG {
+    if first == lease_cache::DAEMON_ARG {
         if args.len() != 2 {
             return Err(CliError::Usage("vault: named lease daemon requires a socket path".to_owned()));
         }
         return lease_cache::run(std::path::Path::new(&args[1]))
             .map(|()| ExitCode::SUCCESS).map_err(CliError::Storage);
     }
-    if args[0] == "__cache-daemon" {
+    if first == "__cache-daemon" {
         return Err(CliError::Usage("vault: legacy identity-cache daemon is retired".to_owned()));
     }
     exec_mode(args)
@@ -688,8 +696,8 @@ fn report_identity_cache_warning(message: &str) -> io::Result<()> {
     stderr.flush()
 }
 
-fn parse_exec_args(args: &[String]) -> Result<(&[String], &[String]), CliError> {
-    let Some(dash_pos) = args.iter().position(|arg| arg == "--") else {
+fn parse_exec_args<T: AsRef<OsStr>>(args: &[T]) -> Result<(&[T], &[T]), CliError> {
+    let Some(dash_pos) = args.iter().position(|arg| arg.as_ref() == "--") else {
         return Err(CliError::InvalidInput(
             "vault: expected '--' before command".to_owned(),
         ));
@@ -704,11 +712,12 @@ fn parse_exec_args(args: &[String]) -> Result<(&[String], &[String]), CliError> 
     Ok((specs, command))
 }
 
-fn exec_mode(args: &[String]) -> Result<ExitCode, CliError> {
+fn exec_mode(args: &[OsString]) -> Result<ExitCode, CliError> {
     let (specs, cmd_args) = parse_exec_args(args)?;
+    let specs = text(specs)?;
     let mut resolved_specs = Vec::with_capacity(specs.len());
     let mut names = Vec::new();
-    for spec in specs {
+    for spec in &specs {
         let spec = parse_env_spec(spec);
         if let EnvSpec::Secret(name) = &spec {
             names.push(*name);
@@ -728,7 +737,7 @@ fn exec_mode(args: &[String]) -> Result<ExitCode, CliError> {
 }
 
 fn run_child(
-    cmd_args: &[String],
+    cmd_args: &[impl AsRef<OsStr>],
     environment: &mut [(String, String)],
 ) -> Result<ExitCode, CliError> {
     let mut command = Command::new(&cmd_args[0]);
