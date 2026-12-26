@@ -1114,7 +1114,6 @@ mod unix_pty {
             thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(headless(&home, &["get", "A"]).stdout, b"value\n");
-        assert_eq!(std::fs::read_link(format!("/proc/{}/cwd", lease_daemon(&home))).unwrap(), std::path::Path::new("/"));
     }
 
     #[cfg(target_os = "linux")]

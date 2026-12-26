@@ -371,6 +371,15 @@ unsafe extern "C" {
     fn setsid() -> i32;
 }
 
+/// The daemon outlives its caller by days, so it keeps none of what that had open or locked, nor its directory. A
+/// kernel before 5.9 can't close the files in one call, and then they stay open.
+#[cfg(target_os = "linux")]
+fn leave_caller() -> io::Result<()> {
+    // SAFETY: nothing here owns a descriptor above standard error yet.
+    unsafe { libc::syscall(libc::SYS_close_range, 3 as libc::c_uint, libc::c_uint::MAX, 0 as libc::c_uint); }
+    std::env::set_current_dir("/")
+}
+
 pub(crate) fn run(path: &Path) -> Result<(), String> {
     let result = (|| -> io::Result<()> {
         let parent = path.parent().ok_or_else(invalid)?;
@@ -391,11 +400,7 @@ pub(crate) fn run(path: &Path) -> Result<(), String> {
                 0 as libc::c_ulong, 0 as libc::c_ulong) } == -1 {
                 return Err(io::Error::last_os_error());
             }
-            // The daemon outlives its caller by days, so it keeps none of what that had open or locked, nor its
-            // directory. A kernel before 5.9 can't do the first in one call, and then they stay open.
-            // SAFETY: nothing here owns a descriptor above standard error yet.
-            unsafe { libc::syscall(libc::SYS_close_range, 3 as libc::c_uint, libc::c_uint::MAX, 0 as libc::c_uint); }
-            std::env::set_current_dir("/")?;
+            leave_caller()?;
             // The socket is private from the start: a client may look at it without the store's lock.
             // SAFETY: umask has no pointer arguments and cannot fail.
             unsafe { libc::umask(0o177); }
@@ -464,6 +469,31 @@ mod tests {
         assert!(find_entry(&entries, "B").is_some());
         expire_at(&mut entries, UtcTime::from_unix_seconds(1005), mono + Duration::from_secs(3));
         assert!(entries.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_daemon_keeps_neither_files_nor_directory_of_its_caller() {
+        use std::os::fd::AsRawFd;
+        let file = fs::File::open("/dev/null").unwrap();
+        assert_ne!(std::env::current_dir().unwrap(), Path::new("/"));
+        // SAFETY: the child has one thread and makes only system calls before it ends.
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0);
+        if child == 0 {
+            let left = leave_caller().is_ok();
+            let mut directory = [0_u8; 2];
+            // SAFETY: the buffer holds "/" and its end, and a longer path is refused.
+            unsafe {
+                let at_root = !libc::getcwd(directory.as_mut_ptr().cast(), directory.len()).is_null();
+                let closed = libc::fcntl(file.as_raw_fd(), libc::F_GETFD) == -1;
+                libc::_exit(if left && at_root && closed { 0 } else { 1 });
+            }
+        }
+        let mut status = 0;
+        // SAFETY: the child is this test's own.
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+        assert_eq!(status, 0);
     }
 
     #[test]
