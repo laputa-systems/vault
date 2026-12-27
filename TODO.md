@@ -34,8 +34,8 @@ Next: 12
 
 - **Area:** Performance · retrieval
 - **Where:** src/macos.rs:158, src/macos.rs:189, src/linux.rs:218, README.md:80
-- **Problem:** Unproven regression risk: normal get and exec retrieval have no performance workload, so slower cache hits or unlocks can reach users unseen. macOS uses a socket cache or Secure Enclave and Linux uses a keyring or passphrase; authentication interaction must be separated from processing time.
-- **Recommendation:** Measure verified retrieval on disposable stores for macOS cache hit and unlock and Linux keyring hit and passphrase unlock; record host, samples, baseline and completed results, and use platform profilers to attribute regressions.
+- **Problem:** Unproven regression risk: [#88](https://github.com/laputa-systems/vault/pull/88) records synthetic PTY timings on the optimized Linux x86-64 and ARM64 named-lease builds, including warm get and two-name exec, authenticated one-shot get and unlock. Warm get takes about 20.7/30.7 ms p50/p95 (24 samples per architecture, including process startup). These are unpaired observations, not controlled comparisons across representative workloads. No comparable native macOS Secure Enclave timing is recorded. The installed release predates named leases; VLT-10 retains the separate owner qualification and release gate.
+- **Recommendation:** Measure verified warm named-lease get and exec and freshly authenticated get and unlock on disposable stores, using controlled interleaved baseline and candidate runs on Linux and, after native macOS qualification, on macOS. Separate authentication interaction from processing time; record host, samples, verified results and baseline, and use platform profilers to attribute regressions.
 - **Fix with:** bench-pyramid
 - **Effort:** M
 
