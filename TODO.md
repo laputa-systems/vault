@@ -57,15 +57,6 @@ Next: 12
 - **Fix with:** bench-pyramid
 - **Effort:** S
 
-### VLT-8 · P3 · qualify Linux legacy keyring retirement
-
-- **Area:** Linux migration testing
-- **Where:** `src/linux.rs::legacy_keyring_is_retired_without_reading_its_payload`; VLT-10 Linux qualification in the [roadmap](docs/roadmap.md)
-- **Problem:** Store-wide cache tests have been replaced by named-lease tests. The upgrade path still requires real kernel evidence that old synthetic entries are revoked, not merely unlinked.
-- **Recommendation:** Verify the isolated private keyring fixture on both native musl CI architectures. Verify the restricted-backend policy separately; an unavailable backend does not prove legacy entries are absent.
-- **Fix with:** none
-- **Effort:** S
-
 ### VLT-11 · P3 · No version output to name the installed build
 
 - **Area:** Owned-tool CLI
