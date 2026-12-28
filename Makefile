@@ -2,6 +2,10 @@ NAME   := vault
 TARGET := $(shell rustc -vV | awk '/^host:/ {print $$2}')
 PREFIX ?= $(HOME)/.local
 
+# Builds use Forge when it is on PATH (the buildlib forge tool installs it),
+# and plain cargo otherwise.
+CARGO ?= $(if $(shell command -v forge 2>/dev/null),forge,cargo)
+
 SIGN_ID ?= -
 OS := $(shell uname -s)
 MUSL_LINK_FLAGS := $(if $(findstring linux-musl,$(TARGET)),-C link-arg=-fuse-ld=mold,)
@@ -10,7 +14,7 @@ KACHE_CACHE_DIR ?=
 KACHE_DOCKER_ARGS := $(if $(KACHE_BIN_DIR),-v "$(KACHE_BIN_DIR)/kache:/usr/local/bin/kache:ro" -v "$(KACHE_BIN_DIR)/kache-engine:/usr/local/bin/kache-engine:ro" -e RUSTC_WRAPPER=kache) $(if $(KACHE_CACHE_DIR),-v "$(KACHE_CACHE_DIR):/kache" -e KACHE_CACHE_DIR=/kache --tmpfs /kache-runtime -e KACHE_RUNTIME_DIR=/kache-runtime)
 
 test:
-	cargo test
+	$(CARGO) test
 
 lint-ci:
 	docker run --rm --init --platform "$(PLATFORM)" $(KACHE_DOCKER_ARGS) -e CI -e CARGO_BUILD_WARNINGS=deny \
@@ -34,7 +38,7 @@ dist-ci: test-ci
 		printf "%s\n" "$$output" | grep -F "test result: ok. 1 passed; 0 failed; 0 ignored;" >/dev/null || { echo "release PTY lifecycle did not execute" >&2; exit 1; }' sh "$(RELEASE_TARGET)"
 
 lint:
-	CARGO_BUILD_WARNINGS=deny cargo check --all-targets --all-features
+	CARGO_BUILD_WARNINGS=deny $(CARGO) check --all-targets --all-features
 
 install: dist
 	$(if $(filter Darwin,$(OS)),codesign --sign "$(SIGN_ID)" --force --timestamp=none target/$(TARGET)/dist/$(NAME),:)
