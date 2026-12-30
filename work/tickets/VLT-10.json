@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/vault",
+    "id": "VLT-10"
+  },
+  "title": "Qualify and release named-secret leases on macOS",
+  "priority": "P0",
+  "state": "open",
+  "problem": "The latest release and the binaries installed from it still cache a store-wide age identity, so one unlock authorizes unrelated secrets. Main has only named leases and is qualified on Linux amd64 and arm64 musl, but the Secure Enclave path needs a person at the Mac. The owner deferred that check and the release on 2026-12-23, with no date set. Where: src/macos.rs, src/lease_cache.rs; [#74](https://github.com/laputa-systems/vault/issues/74). Area: Needs owner · security · macOS Secure Enclave · release.",
+  "recommendation": "On native macOS arm64 with a disposable store, run the two ignored Secure Enclave tests, then unlock one name, confirm an unrelated name is refused without a prompt, lock it, and recover the store. Release from the qualified commit, install it, and close #74.",
+  "decision_ids": [
+    "VLT-10/mac-qualification"
+  ]
+}

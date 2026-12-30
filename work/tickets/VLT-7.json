@@ -1,0 +1,17 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/vault",
+    "id": "VLT-7"
+  },
+  "title": "CLI startup and distribution size have no ongoing performance comparison",
+  "priority": "P3",
+  "state": "open",
+  "problem": "Unproven regression risk: a one-off release-profile size comparison is not an ongoing distribution-size or startup measurement, so changes can increase download footprint or delay every invocation unnoticed. Where: Makefile:41, Cargo.toml:26.",
+  "recommendation": "Record distribution binary size and verified CLI startup latency for representative release builds on supported platforms, with host and baseline and interleaved timing; use process-level CPU sampling if startup regresses.",
+  "scope": [
+    "Makefile",
+    "Cargo.toml"
+  ]
+}

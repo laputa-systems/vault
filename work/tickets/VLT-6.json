@@ -1,0 +1,17 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/vault",
+    "id": "VLT-6"
+  },
+  "title": "Store growth has no list or retrieval performance evidence",
+  "priority": "P3",
+  "state": "open",
+  "problem": "Unproven regression risk: no representative list or get workload compares store sizes or secret sizes, so a scaling regression can ship without being noticed until users have larger stores. Where: src/macos.rs:241, src/linux.rs:315, src/macos.rs:158, src/linux.rs:218.",
+  "recommendation": "Measure successful list and get on disposable stores across representative entry counts and value sizes, verify names and values, and compare interleaved runs against a recorded baseline; use filesystem syscall counts and CPU sampling for attribution.",
+  "scope": [
+    "src/macos.rs",
+    "src/linux.rs"
+  ]
+}
