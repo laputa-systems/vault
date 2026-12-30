@@ -25,7 +25,7 @@ The roadmap, [docs/roadmap.md](docs/roadmap.md), holds all current and future wo
 - Secure Enclave sidecar and ABI: `src/secure_enclave.rs` tests; hardware authentication test ignored by default. Same-Mac recovery roundtrip is ignored by default; cross-Mac recovery: none.
 - Named leases: `src/lease_cache.rs` deterministic protocol/expiry unit tests and `tests/terminal_cli.rs::named_lease_lifecycle_is_fully_headless` real Linux CLI/PTY integration. `make test-ci` runs the entire Linux suite with keyctl available for the synthetic legacy migration fixture. No owner-only Linux checks, ignored security tests, real credentials, or interactive prompts are permitted. Run Linux amd64 and arm64 musl in CI. Only actual Secure Enclave authentication/recovery on macOS remains owner/hardware dependent.
 - Public library API and network endpoints: none; this is a CLI.
-- Performance workload: none; no benchmark or established user-visible performance gate exists. Ranked gaps are tickets in [TODO.md](TODO.md).
+- Performance workload: none; no benchmark or established user-visible performance gate exists. Ranked gaps are tickets in [work/tickets](work/tickets).
 
 ## Invariants
 

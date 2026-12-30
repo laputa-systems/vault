@@ -1,0 +1,17 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/vault",
+    "id": "VLT-4"
+  },
+  "title": "No macOS test starts the named-lease daemon",
+  "priority": "P3",
+  "state": "open",
+  "problem": "The real daemon lifecycle runs only on Linux. macOS covers expiry and the protocol in process, so a failure to spawn, bind or detach the daemon there would reach users unseen. The stranded branches' cache_spawn.rs covered the removed store-wide cache and cannot be ported. Where: src/lease_cache.rs `connect_or_start`, `run`; tests/terminal_cli.rs `named_lease_lifecycle_is_fully_headless` (Linux only).",
+  "recommendation": "Start the daemon through the test binary on macOS with synthetic values, read and lock a name, and prove the test with one injected startup fault. Then delete the stranded branches (origin/deslop/budget-receipt, origin/deslop/store-gate) after checking they hold nothing else.",
+  "scope": [
+    "src/lease_cache.rs",
+    "tests/terminal_cli.rs"
+  ]
+}
