@@ -1,16 +1,1 @@
-{
-  "kind": "ticket",
-  "version": 2,
-  "ref": {
-    "repo": "laputa-systems/vault",
-    "id": "VLT-3"
-  },
-  "title": "Cross-Mac recovery has no end-to-end check",
-  "priority": "P3",
-  "state": "open",
-  "problem": "Test-gap finding: recovery decrypts the backup identity and replaces the device-bound sidecar, but the ignored roundtrip exercises only one Mac; the harness documentation says cross-Mac recovery requires a separate check. Failure of cross-Mac recovery is unproven. A user discovering an incompatibility only after moving a backup could lose access to secrets. Where: src/macos.rs:281, src/macos.rs:2160, tests/security_macos/README.md:19. Area: Needs owner · two-Mac recovery.",
-  "recommendation": "Add a documented, repeatable two-Mac recovery boundary check using a disposable store, verifying recovery and readback after transfer, plus rejection of a wrong passphrase. Include src/macos.rs, src/secure_enclave.rs and src/store.rs in the critical mutation scope.",
-  "decision_ids": [
-    "VLT-3/two-mac-recovery"
-  ]
-}
+{"decision_ids":["VLT-3/two-mac-recovery"],"done_when":["Run the documented recovery exercise across two distinct Macs using only disposable test data. Require successful readback on the destination and rejection of the wrong passphrase. Preserve the separate single-machine result and keep fixture secrets out of reports."],"kind":"ticket","priority":"P3","problem":"Test-gap finding: recovery decrypts the backup identity and replaces the device-bound sidecar, but the ignored roundtrip exercises only one Mac; the harness documentation says cross-Mac recovery requires a separate check. Failure of cross-Mac recovery is unproven. A user discovering an incompatibility only after moving a backup could lose access to secrets. Where: src/macos.rs:281, src/macos.rs:2160, tests/security_macos/README.md:19. Area: Needs owner · two-Mac recovery.","recommendation":"Add a documented, repeatable two-Mac recovery boundary check using a disposable store, verifying recovery and readback after transfer, plus rejection of a wrong passphrase. Include src/macos.rs, src/secure_enclave.rs and src/store.rs in the critical mutation scope.","ref":{"id":"VLT-3","repo":"laputa-systems/vault"},"scope":["src/macos.rs","src/secure_enclave.rs","src/store.rs","tests/security_macos/README.md"],"state":"open","title":"Cross-Mac recovery has no end-to-end check","version":2}
